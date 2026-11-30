@@ -14,7 +14,7 @@
 #   --dataset-name NAME  Remote folder under datasets/ (required with --skip-dataset;
 #                        defaults to the basename of --dataset)
 #   --skip-dataset       Dataset is already at the remote path
-#   --skip-build         compose up without --build
+#   --skip-build         accepted, unused; compose pulls the ECR image
 #   --on-lambda          Internal: run the on-box half (clone, docker, compose)
 #   -h, --help
 #
@@ -324,10 +324,8 @@ prepare_lambda_box() {
 
     tmux has-session -t train 2>/dev/null || sg docker -c 'tmux new-session -d -s train'
 
-    build_flag=""
-    [[ "${SKIP_BUILD}" != true ]] && build_flag="--build"
-    log "compose up lerobot-train ${build_flag}"
-    sg docker -c "HOST_UID=${uid} HOST_GID=${gid} LEROBOT_EXTRAS=$(printf %q "${LEROBOT_EXTRAS}") docker compose -f docker/docker-compose.train.yml up -d ${build_flag}"
+    log "compose pull and up lerobot-train"
+    sg docker -c "HOST_UID=${uid} HOST_GID=${gid} docker compose -f docker/docker-compose.train.yml up -d"
 
     verify_container
     print_train_hint

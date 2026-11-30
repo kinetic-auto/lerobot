@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Launch one Lambda GPU from the runner, build lerobot-train on it, and sync
-# one S3 dataset with the AWS CLI inside that image. Does not start training.
-# Does not terminate the instance.
+# Launch one Lambda GPU from the runner, pull kinetic-lerobot:latest onto it,
+# and sync one S3 dataset with the AWS CLI inside that image. Does not start
+# training. Does not terminate the instance. Does not build the image.
 #
-# AWS keys are taken from the environment and passed only into `docker run`.
-# They are not written to a credentials file and not baked into the image.
+# AWS keys are taken from the environment. The host uses them for one ECR
+# login, and the sync container receives them. They are not written to a
+# credentials file and not baked into the image.
 #
 #   LAMBDA_CLOUD_API_KEY=... AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
 #     ./scripts/lambda_instance_stub.sh
 #
 # Environment:
 #   LAMBDA_CLOUD_API_KEY     required on the runner
-#   AWS_ACCESS_KEY_ID        required; forwarded into the sync container
-#   AWS_SECRET_ACCESS_KEY    required; forwarded into the sync container
+#   AWS_ACCESS_KEY_ID        required; ECR login on the host, then the sync container
+#   AWS_SECRET_ACCESS_KEY    required; ECR login on the host, then the sync container
 #   AWS_DEFAULT_REGION       default us-west-1
 #   INSTANCE_TYPE            default auto
 #   REGION                   default empty (closest region to AWS us-west-1)
@@ -27,8 +28,9 @@ REGION="${REGION:-}"
 SSH_USER="ubuntu"
 SSH_KEY_NAME="supertower"
 SSH_WAIT_SECONDS=600
-REMOTE_REPO="${REMOTE_REPO:-/home/${SSH_USER}/github_repos/lerobot}"
 REMOTE_DATA_ROOT="${REMOTE_DATA_ROOT:-/var/tmp/lerobot}"
+ECR_REGISTRY="793453186550.dkr.ecr.us-west-1.amazonaws.com"
+ECR_IMAGE="${ECR_REGISTRY}/kinetic-lerobot:latest"
 ON_INSTANCE=false
 
 die() {
@@ -70,18 +72,23 @@ on_instance() {
         sudo adduser "$(id -un)" docker
     fi
 
+    command -v aws >/dev/null || die "aws is not installed"
     log "dataset dir ${dest}"
     sudo mkdir -p "${dest}"
     sudo chown -R "$(id -un):$(id -gn)" "${REMOTE_DATA_ROOT}"
 
-    [[ -f "${REMOTE_REPO}/docker/Dockerfile.train" ]] || die "repo missing at ${REMOTE_REPO}"
     [[ "${S3_URI}" =~ ^s3://[A-Za-z0-9._/-]+$ ]] || die "S3_URI has characters this stub will not pass to the shell"
     [[ "${name}" =~ ^[A-Za-z0-9._-]+$ ]] || die "dataset name has characters this stub will not pass to the shell"
     [[ "${REMOTE_DATA_ROOT}" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "REMOTE_DATA_ROOT has characters this stub will not pass to the shell"
-    cd "${REMOTE_REPO}"
-    log "building lerobot-train"
-    # sg runs the command with /bin/sh. bash -c keeps the docker argv out of dash.
-    sg docker -c "bash -c 'docker build -f docker/Dockerfile.train -t lerobot-train:latest .'"
+    [[ "${AWS_DEFAULT_REGION}" =~ ^[a-z0-9-]+$ ]] || die "AWS_DEFAULT_REGION has characters this stub will not pass to the shell"
+
+    log "logging in to ${ECR_REGISTRY}"
+    # sg runs the command with /bin/sh. bash -c keeps the pipe in bash, and the
+    # password stays on that pipe.
+    sg docker -c "bash -c 'aws ecr get-login-password --region ${AWS_DEFAULT_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}'"
+
+    log "pulling ${ECR_IMAGE}"
+    sg docker -c "bash -c 'docker pull ${ECR_IMAGE} && docker tag ${ECR_IMAGE} lerobot-train:latest'"
 
     log "s3 sync ${S3_URI} -> ${dest}"
     sg docker -c "bash -c 'docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION -v ${REMOTE_DATA_ROOT}:/data --entrypoint aws lerobot-train:latest s3 sync ${S3_URI} /data/datasets/${name}/'"
@@ -104,33 +111,13 @@ wait_for_ssh() {
     done
 }
 
-sync_repo() {
-    local ip=$1
-    local repo ssh_cmd
-    repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    ssh_cmd="ssh ${SSH_OPTS[*]}"
-    log "rsync repo -> ${SSH_USER}@${ip}:${REMOTE_REPO}"
-    ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "mkdir -p $(printf %q "$(dirname "${REMOTE_REPO}")")"
-    rsync -a \
-        --exclude '.git/' \
-        --exclude '.venv/' \
-        --exclude 'model_zoo/' \
-        --exclude '.train_home/' \
-        --exclude 'outputs/' \
-        --exclude 'wandb/' \
-        --exclude 'tests/outputs/' \
-        -e "${ssh_cmd}" \
-        "${repo}/" \
-        "${SSH_USER}@${ip}:${REMOTE_REPO}/"
-}
-
 run_on_instance() {
     local ip=$1
     local script_path
     script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-    log "building image and syncing dataset on ${ip}"
+    log "pulling image and syncing dataset on ${ip}"
     ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
-        "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") S3_URI=$(printf %q "${S3_URI}") REMOTE_REPO=$(printf %q "${REMOTE_REPO}") REMOTE_DATA_ROOT=$(printf %q "${REMOTE_DATA_ROOT}") bash -s -- --on-instance" \
+        "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") S3_URI=$(printf %q "${S3_URI}") REMOTE_DATA_ROOT=$(printf %q "${REMOTE_DATA_ROOT}") bash -s -- --on-instance" \
         < "${script_path}"
 }
 
@@ -176,7 +163,6 @@ launch_and_prepare() {
     [[ -n "${instance_id}" && -n "${ip}" ]] || die "launch did not print instance_id and ip"
 
     wait_for_ssh "${ip}"
-    sync_repo "${ip}"
     run_on_instance "${ip}"
 
     log "instance left running"

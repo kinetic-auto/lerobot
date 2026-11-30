@@ -1,7 +1,7 @@
 # A push to feat/tensorboard-training, and a manual dispatch, launch one
-# Lambda GPU, build lerobot-train on it, and sync one S3 dataset with the
-# AWS CLI inside that image.
-# They do not start training and do not terminate the instance.
+# Lambda GPU, pull kinetic-lerobot:latest onto it, and sync one S3 dataset
+# with the AWS CLI inside that image.
+# They do not build the image, start training, or terminate the instance.
 #
 # Launch returns when the instance has a public IP. SSH from this runner is
 # the ready check. The API status is not waited on.
@@ -17,14 +17,15 @@
 # The Lambda SSH key named supertower is the public key at
 # kinetic@supertower:~/.ssh/id_ed25519.pub. This job runs on that host so it
 # can SSH to the new instance with the matching private key.
-# AWS keys are passed only into the dataset-sync container.
+# AWS keys log the host into ECR, then pass into the dataset-sync container.
+# They are not written to a credentials file.
 
 name: Lambda instance
 
 on:
-  push:
-    branches:
-      - feat/tensorboard-training
+  # push:
+  #   branches:
+  #     - feat/tensorboard-training
   # pull_request:
   #   branches:
   #     - main
@@ -51,7 +52,7 @@ permissions:
 
 jobs:
   stub:
-    name: Launch, build, and sync
+    name: Launch, pull, and sync
     runs-on: [self-hosted, X64, supertower]
     timeout-minutes: 180
     steps:
@@ -59,7 +60,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Launch instance, build image, sync dataset
+      - name: Launch instance, pull image, sync dataset
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}

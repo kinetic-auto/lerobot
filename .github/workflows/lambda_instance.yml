@@ -15,12 +15,12 @@
 name: Lambda instance
 
 on:
-  push:
-    branches:
-      - feat/tensorboard-training
-  pull_request:
-    branches:
-      - main
+  # push:
+  #   branches:
+  #     - feat/tensorboard-training
+  # pull_request:
+  #   branches:
+  #     - main
   workflow_dispatch:
     inputs:
       instance_type:

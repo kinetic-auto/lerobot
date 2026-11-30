@@ -8,9 +8,9 @@
 name: Lambda API probe
 
 on:
-  push:
-    branches:
-      - feat/tensorboard-training
+  # push:
+  #   branches:
+  #     - feat/tensorboard-training
   workflow_dispatch:
 
 concurrency:

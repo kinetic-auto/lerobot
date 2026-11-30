@@ -23,6 +23,9 @@
 #   CUDA_VISIBLE_DEVICES — restrict which GPUs the trainer sees
 #   WANDB_MODE     — offline by default so nothing is uploaded; set to "online"
 #                    with WANDB_API_KEY to stream metrics to wandb
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
+#   AWS_DEFAULT_REGION — forwarded into the container when set on the process
+#                    that starts compose. Not written to a credentials file.
 
 name: lerobot-train
 
@@ -57,6 +60,11 @@ services:
       # would hide every GPU from torch instead of leaving the default.
       - WANDB_API_KEY
       - CUDA_VISIBLE_DEVICES
+      # Runtime credentials. Unset on the host means the container has no keys.
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - AWS_DEFAULT_REGION
     volumes:
       - ${DATA_ROOT:-/var/tmp/lerobot}:/data
       - ../model_zoo:/lerobot/model_zoo

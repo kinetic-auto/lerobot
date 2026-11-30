@@ -1,0 +1,40 @@
+# Print the dataset path and the commit that holds the train command.
+# Does not launch an instance, sync a dataset, or start training.
+#
+# Train flags stay in scripts/setup_lambda_train.sh on the dispatched commit.
+# The only dispatch input is the dataset directory.
+
+name: Lambda train
+
+on:
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: Local LeRobot dataset directory (folder that contains meta/info.json)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  inputs:
+    name: Print train inputs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Print dataset and commit
+        env:
+          DATASET: ${{ inputs.dataset }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DATASET}" ]]; then
+            echo "error: dataset is required" >&2
+            exit 1
+          fi
+          echo "dataset=${DATASET}"
+          echo "dataset_name=$(basename "${DATASET}")"
+          echo "github_sha=${GITHUB_SHA}"

@@ -13,7 +13,9 @@
 # Operations: list-types, list-instances, list-ssh-keys, resolve, launch, status, terminate
 #
 # Launch refuses any instance type other than gpu_1x_*. The image is omitted so
-# Lambda uses the default Lambda Stack image. The instance is left running.
+# Lambda uses the default Lambda Stack image. Launch returns once the instance
+# has a public IP. It does not wait for status=active. The caller SSHes to
+# decide the box is usable. The instance is left running.
 #
 # Environment:
 #   LAMBDA_CLOUD_API_KEY   Lambda Cloud API key (Bearer token). Never printed.
@@ -343,12 +345,14 @@ launch_instance() {
 
 poll_until_ready() {
     local id=$1
-    local deadline body status
+    local deadline body status ip
     deadline=$(( $(date +%s) + POLL_TIMEOUT_SECONDS ))
 
     while true; do
         request GET "/instances/${id}"
         body=${RESPONSE_BODY}
+        status=""
+        ip=""
         if [[ "${HTTP_CODE}" == "404" ]]; then
             log "instance ${id} not visible yet"
             status="booting"
@@ -358,15 +362,11 @@ poll_until_ready() {
             exit 1
         else
             status=$(jq -r '.data.status' <<<"${body}")
-            log "instance ${id} status=${status} ip=$(jq -r '.data.ip // ""' <<<"${body}")"
+            ip=$(jq -r '.data.ip // ""' <<<"${body}")
+            log "instance ${id} status=${status} ip=${ip}"
         fi
 
         case "${status}" in
-            active)
-                print_instance "${body}"
-                log "instance ${id} is active and was left running"
-                return 0
-                ;;
             unhealthy|terminated|terminating|preempted)
                 if [[ "${HTTP_CODE}" != "404" ]]; then
                     print_instance "${body}"
@@ -374,6 +374,12 @@ poll_until_ready() {
                 die "instance ${id} entered ${status}; terminate it to stop billing"
                 ;;
         esac
+
+        if [[ -n "${ip}" && "${ip}" != "null" ]]; then
+            print_instance "${body}"
+            log "instance ${id} has ip ${ip} (status=${status}); left running for SSH"
+            return 0
+        fi
 
         if (( $(date +%s) >= deadline )); then
             if [[ "${HTTP_CODE}" != "404" ]]; then
@@ -383,7 +389,7 @@ poll_until_ready() {
                 echo "status=${status}"
                 echo "ip="
             fi
-            die "timed out after ${POLL_TIMEOUT_SECONDS}s waiting for ${id}; instance was left running"
+            die "timed out after ${POLL_TIMEOUT_SECONDS}s waiting for an ip on ${id}; instance was left running"
         fi
         sleep "${POLL_INTERVAL_SECONDS}"
     done

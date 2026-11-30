@@ -1,23 +1,30 @@
-# A push to feat/tensorboard-training only prints the chosen pair.
-# A pull request into main, and a manual dispatch, launch that pair and
-# report whether aws is on the host and in a local lerobot-train image.
-# They do not install, build, or train.
+# A push to feat/tensorboard-training, and a manual dispatch, launch one
+# Lambda GPU, build lerobot-train on it, and sync one S3 dataset with the
+# AWS CLI inside that image.
+# They do not start training and do not terminate the instance.
+#
+# Launch returns when the instance has a public IP. SSH from this runner is
+# the ready check. The API status is not waited on.
+#
 # With no inputs, selection is the cheapest single-GPU pair, then the region
 # closest to AWS us-west-1.
 #
-# Requires the repository secret LAMBDA_CLOUD_API_KEY:
+# Requires repository secrets:
 #   gh secret set LAMBDA_CLOUD_API_KEY --repo kinetic-auto/lerobot
+#   gh secret set AWS_ACCESS_KEY_ID --repo kinetic-auto/lerobot
+#   gh secret set AWS_SECRET_ACCESS_KEY --repo kinetic-auto/lerobot
 #
 # The Lambda SSH key named supertower is the public key at
-# kinetic@supertower:~/.ssh/id_ed25519.pub. A pull request or manual dispatch
-# runs on that host so it can SSH to the new instance with the matching private key.
+# kinetic@supertower:~/.ssh/id_ed25519.pub. This job runs on that host so it
+# can SSH to the new instance with the matching private key.
+# AWS keys are passed only into the dataset-sync container.
 
 name: Lambda instance
 
 on:
-  # push:
-  #   branches:
-  #     - feat/tensorboard-training
+  push:
+    branches:
+      - feat/tensorboard-training
   # pull_request:
   #   branches:
   #     - main
@@ -43,131 +50,24 @@ permissions:
   contents: read
 
 jobs:
-  resolve:
-    name: Resolve instance
+  stub:
+    name: Launch, build, and sync
     runs-on: [self-hosted, X64, supertower]
-    timeout-minutes: 25
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Require Lambda API key
+      - name: Launch instance, build image, sync dataset
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
-        run: |
-          if [[ -z "${LAMBDA_CLOUD_API_KEY}" ]]; then
-            echo "error: repository secret LAMBDA_CLOUD_API_KEY is not set" >&2
-            exit 1
-          fi
-
-      - name: Resolve instance type and region
-        id: resolve
-        env:
-          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-west-1
           INSTANCE_TYPE: ${{ inputs.instance_type || 'auto' }}
           REGION: ${{ inputs.region }}
         run: |
           set -euo pipefail
-          output="${RUNNER_TEMP}/lambda-resolve.txt"
-          ./scripts/lambda_cloud.sh resolve \
-            --instance-type "${INSTANCE_TYPE}" \
-            --region "${REGION}" | tee "${output}"
-          instance_type="$(awk -F= '$1 == "instance_type" { print $2 }' "${output}" | tail -n 1)"
-          region="$(awk -F= '$1 == "region" { print $2 }' "${output}" | tail -n 1)"
-          if [[ -z "${instance_type}" || -z "${region}" ]]; then
-            echo "error: resolve did not print instance_type and region" >&2
-            exit 1
-          fi
-          echo "instance_type=${instance_type}" >> "${GITHUB_OUTPUT}"
-          echo "region=${region}" >> "${GITHUB_OUTPUT}"
-
-      - name: Launch instance
-        id: launch
-        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
-        env:
-          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
-          INSTANCE_TYPE: ${{ steps.resolve.outputs.instance_type }}
-          REGION: ${{ steps.resolve.outputs.region }}
-        run: |
-          set -euo pipefail
-          output="${RUNNER_TEMP}/lambda-launch.txt"
-          ./scripts/lambda_cloud.sh launch \
-            --instance-type "${INSTANCE_TYPE}" \
-            --region "${REGION}" \
-            --ssh-key-name supertower \
-            --name lerobot-train | tee "${output}"
-          instance_id="$(awk -F= '$1 == "instance_id" { print $2 }' "${output}" | tail -n 1)"
-          ip="$(awk -F= '$1 == "ip" { print $2 }' "${output}" | tail -n 1)"
-          if [[ -z "${instance_id}" || -z "${ip}" ]]; then
-            echo "error: launch did not print instance_id and ip" >&2
-            exit 1
-          fi
-          echo "instance_id=${instance_id}" >> "${GITHUB_OUTPUT}"
-          echo "ip=${ip}" >> "${GITHUB_OUTPUT}"
-
-      - name: Report AWS tools
-        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
-        env:
-          INSTANCE_IP: ${{ steps.launch.outputs.ip }}
-        run: |
-          set -euo pipefail
-          key="${HOME}/.ssh/id_ed25519"
-          if [[ ! -f "${key}" ]]; then
-            echo "error: ${key} is not on this runner" >&2
-            exit 1
-          fi
-          ssh_opts=(
-            -i "${key}"
-            -o IdentitiesOnly=yes
-            -o StrictHostKeyChecking=accept-new
-            -o ConnectTimeout=10
-            -o BatchMode=yes
-          )
-          deadline=$(( $(date +%s) + 180 ))
-          until ssh "${ssh_opts[@]}" "ubuntu@${INSTANCE_IP}" true; do
-            if (( $(date +%s) >= deadline )); then
-              echo "error: ssh to ubuntu@${INSTANCE_IP} did not come up within 3 minutes" >&2
-              exit 1
-            fi
-            sleep 15
-          done
-          ssh "${ssh_opts[@]}" "ubuntu@${INSTANCE_IP}" bash -s << 'EOF'
-          set -uo pipefail
-          echo "host aws"
-          if command -v aws >/dev/null 2>&1; then
-            aws --version
-          else
-            echo "aws: absent"
-          fi
-
-          echo "lerobot-train image"
-          dock=(docker)
-          if ! docker info >/dev/null 2>&1; then
-            dock=(sudo docker)
-          fi
-          if ! "${dock[@]}" info >/dev/null 2>&1; then
-            echo "error: docker is not usable" >&2
-            exit 1
-          fi
-          mapfile -t images < <("${dock[@]}" images --format '{{.Repository}}:{{.Tag}}' | awk -F: '$1 == "lerobot-train" { print }')
-          if [[ ${#images[@]} -eq 0 ]]; then
-            echo "lerobot-train image: absent"
-            exit 0
-          fi
-          image="${images[0]}"
-          echo "image=${image}"
-          if ! "${dock[@]}" run --rm --network none --entrypoint aws "${image}" --version; then
-            echo "aws: absent"
-          fi
-          if "${dock[@]}" run --rm --network none --entrypoint python3 "${image}" -c "import boto3"; then
-            echo "boto3: present"
-          else
-            echo "boto3: absent"
-          fi
-          if "${dock[@]}" run --rm --network none --entrypoint python3 "${image}" -c "import s3fs"; then
-            echo "s3fs: present"
-          else
-            echo "s3fs: absent"
-          fi
-          EOF
+          chmod +x ./scripts/lambda_instance_stub.sh
+          ./scripts/lambda_instance_stub.sh

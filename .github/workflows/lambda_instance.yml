@@ -1,9 +1,16 @@
-# Print the single-GPU pair the launch rule would pick. Does not launch.
-# A push to feat/tensorboard-training resolves too. Auto picks the cheapest
-# single-GPU pair, then the region closest to AWS us-west-1.
+# A push to feat/tensorboard-training only prints the chosen pair.
+# A pull request into main, and a manual dispatch, launch that pair and
+# report whether aws is on the host and in a local lerobot-train image.
+# They do not install, build, or train.
+# With no inputs, selection is the cheapest single-GPU pair, then the region
+# closest to AWS us-west-1.
 #
 # Requires the repository secret LAMBDA_CLOUD_API_KEY:
 #   gh secret set LAMBDA_CLOUD_API_KEY --repo kinetic-auto/lerobot
+#
+# The Lambda SSH key named supertower is the public key at
+# kinetic@supertower:~/.ssh/id_ed25519.pub. A pull request or manual dispatch
+# runs on that host so it can SSH to the new instance with the matching private key.
 
 name: Lambda instance
 
@@ -11,6 +18,9 @@ on:
   push:
     branches:
       - feat/tensorboard-training
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       instance_type:
@@ -24,7 +34,7 @@ on:
         required: false
         default: ""
 
-# A second run waits. This job does not launch.
+# A second run waits. It does not cancel a launch that is already billed.
 concurrency:
   group: lambda-instance
   cancel-in-progress: false
@@ -36,7 +46,7 @@ jobs:
   resolve:
     name: Resolve instance
     runs-on: [self-hosted, X64, supertower]
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -52,12 +62,112 @@ jobs:
           fi
 
       - name: Resolve instance type and region
+        id: resolve
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
           INSTANCE_TYPE: ${{ inputs.instance_type || 'auto' }}
           REGION: ${{ inputs.region }}
         run: |
           set -euo pipefail
+          output="${RUNNER_TEMP}/lambda-resolve.txt"
           ./scripts/lambda_cloud.sh resolve \
             --instance-type "${INSTANCE_TYPE}" \
-            --region "${REGION}"
+            --region "${REGION}" | tee "${output}"
+          instance_type="$(awk -F= '$1 == "instance_type" { print $2 }' "${output}" | tail -n 1)"
+          region="$(awk -F= '$1 == "region" { print $2 }' "${output}" | tail -n 1)"
+          if [[ -z "${instance_type}" || -z "${region}" ]]; then
+            echo "error: resolve did not print instance_type and region" >&2
+            exit 1
+          fi
+          echo "instance_type=${instance_type}" >> "${GITHUB_OUTPUT}"
+          echo "region=${region}" >> "${GITHUB_OUTPUT}"
+
+      - name: Launch instance
+        id: launch
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+        env:
+          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
+          INSTANCE_TYPE: ${{ steps.resolve.outputs.instance_type }}
+          REGION: ${{ steps.resolve.outputs.region }}
+        run: |
+          set -euo pipefail
+          output="${RUNNER_TEMP}/lambda-launch.txt"
+          ./scripts/lambda_cloud.sh launch \
+            --instance-type "${INSTANCE_TYPE}" \
+            --region "${REGION}" \
+            --ssh-key-name supertower \
+            --name lerobot-train | tee "${output}"
+          instance_id="$(awk -F= '$1 == "instance_id" { print $2 }' "${output}" | tail -n 1)"
+          ip="$(awk -F= '$1 == "ip" { print $2 }' "${output}" | tail -n 1)"
+          if [[ -z "${instance_id}" || -z "${ip}" ]]; then
+            echo "error: launch did not print instance_id and ip" >&2
+            exit 1
+          fi
+          echo "instance_id=${instance_id}" >> "${GITHUB_OUTPUT}"
+          echo "ip=${ip}" >> "${GITHUB_OUTPUT}"
+
+      - name: Report AWS tools
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+        env:
+          INSTANCE_IP: ${{ steps.launch.outputs.ip }}
+        run: |
+          set -euo pipefail
+          key="${HOME}/.ssh/id_ed25519"
+          if [[ ! -f "${key}" ]]; then
+            echo "error: ${key} is not on this runner" >&2
+            exit 1
+          fi
+          ssh_opts=(
+            -i "${key}"
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=accept-new
+            -o ConnectTimeout=10
+            -o BatchMode=yes
+          )
+          deadline=$(( $(date +%s) + 180 ))
+          until ssh "${ssh_opts[@]}" "ubuntu@${INSTANCE_IP}" true; do
+            if (( $(date +%s) >= deadline )); then
+              echo "error: ssh to ubuntu@${INSTANCE_IP} did not come up within 3 minutes" >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          ssh "${ssh_opts[@]}" "ubuntu@${INSTANCE_IP}" bash -s << 'EOF'
+          set -uo pipefail
+          echo "host aws"
+          if command -v aws >/dev/null 2>&1; then
+            aws --version
+          else
+            echo "aws: absent"
+          fi
+
+          echo "lerobot-train image"
+          dock=(docker)
+          if ! docker info >/dev/null 2>&1; then
+            dock=(sudo docker)
+          fi
+          if ! "${dock[@]}" info >/dev/null 2>&1; then
+            echo "error: docker is not usable" >&2
+            exit 1
+          fi
+          mapfile -t images < <("${dock[@]}" images --format '{{.Repository}}:{{.Tag}}' | awk -F: '$1 == "lerobot-train" { print }')
+          if [[ ${#images[@]} -eq 0 ]]; then
+            echo "lerobot-train image: absent"
+            exit 0
+          fi
+          image="${images[0]}"
+          echo "image=${image}"
+          if ! "${dock[@]}" run --rm --network none --entrypoint aws "${image}" --version; then
+            echo "aws: absent"
+          fi
+          if "${dock[@]}" run --rm --network none --entrypoint python3 "${image}" -c "import boto3"; then
+            echo "boto3: present"
+          else
+            echo "boto3: absent"
+          fi
+          if "${dock[@]}" run --rm --network none --entrypoint python3 "${image}" -c "import s3fs"; then
+            echo "s3fs: present"
+          else
+            echo "s3fs: absent"
+          fi
+          EOF

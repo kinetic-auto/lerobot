@@ -19,12 +19,12 @@ import numpy as np
 import pytest
 
 from lerobot.ros2.observation import (
+    build_action,
+    build_observation_state,
+    map_joint_names,
     policy_state_action_layout_from_checkpoint,
     resize_image_with_pad,
-    map_joint_names,
-    build_observation_state,
     resolve_checkpoint_dir,
-    build_action,
 )
 
 MODEL_JOINTS = [
@@ -37,6 +37,7 @@ MODEL_JOINTS = [
     "right_joint6",
 ]
 
+
 def test_build_observation_state_orders_position_then_effort():
     positions = [float(index) for index in range(7)]
     efforts = [float(index + 10) for index in range(7)]
@@ -48,6 +49,7 @@ def test_build_observation_state_orders_position_then_effort():
     assert packed.shape == (14,)
     assert packed.tolist() == pytest.approx(positions + efforts)
 
+
 def test_resize_image_with_pad_pads_1080p_into_480_by_640():
     pytest.importorskip("cv2")
     image = np.full((1080, 1920, 3), 255, dtype=np.uint8)
@@ -57,6 +59,7 @@ def test_resize_image_with_pad_pads_1080p_into_480_by_640():
     assert int(resized[:60].sum()) == 0
     assert int(resized[420:].sum()) == 0
     assert int(resized[60:420].min()) == 255
+
 
 def test_map_joint_names_rewrites_the_arm_prefix():
     mapped = map_joint_names(
@@ -75,9 +78,11 @@ def test_map_joint_names_rewrites_the_arm_prefix():
         "follower_r_joint6",
     ]
 
+
 def test_map_joint_names_rejects_a_foreign_prefix():
     with pytest.raises(ValueError, match="follower_l_joint1"):
         map_joint_names(["follower_l_joint1"], "follower_r_", "right_")
+
 
 def test_policy_state_action_layout_from_checkpoint_reads_metadata(tmp_path):
     checkpoint_dir = os.fspath(tmp_path)
@@ -96,11 +101,13 @@ def test_policy_state_action_layout_from_checkpoint_reads_metadata(tmp_path):
     assert layout.state_types == ("position", "effort")
     assert layout.action_types == ("position", "effort")
 
+
 def test_policy_state_action_layout_from_checkpoint_requires_the_io_block(tmp_path):
     checkpoint_dir = os.fspath(tmp_path)
     _write_checkpoint(checkpoint_dir, {})
     with pytest.raises(RuntimeError, match="has no io block"):
         policy_state_action_layout_from_checkpoint(resolve_checkpoint_dir(checkpoint_dir))
+
 
 def test_resolve_checkpoint_dir_accepts_the_pretrained_model_child(tmp_path):
     checkpoint_dir = os.fspath(tmp_path)
@@ -109,11 +116,13 @@ def test_resolve_checkpoint_dir_accepts_the_pretrained_model_child(tmp_path):
     assert resolve_checkpoint_dir(checkpoint_dir) == pretrained
     assert resolve_checkpoint_dir(pretrained) == pretrained
 
+
 def test_build_action_separates_position_and_effort():
     action = np.arange(14, dtype=np.float32)
     blocks = build_action(action, 7, ["position", "effort"])
     assert blocks["position"].tolist() == pytest.approx(list(range(7)))
     assert blocks["effort"].tolist() == pytest.approx(list(range(7, 14)))
+
 
 def _write_checkpoint(path: str, metadata: dict) -> None:
     pretrained = os.path.join(path, "pretrained_model")

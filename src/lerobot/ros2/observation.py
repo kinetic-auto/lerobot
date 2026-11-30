@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Checkpoint policy state-action layout and observation packing for the ROS 2 policy node.
-"""
+"""Checkpoint policy state-action layout and observation packing for the ROS 2 policy node."""
 
 from __future__ import annotations
 
@@ -24,15 +23,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
-@dataclass(frozen=True)
 
+@dataclass(frozen=True)
 class PolicyStateActionLayout:
-    """Joint names and state and action blocks.
-    """
+    """Joint names and state and action blocks."""
 
     joint_names: tuple[str, ...]
     state_types: tuple[str, ...]
     action_types: tuple[str, ...]
+
 
 def resolve_checkpoint_dir(checkpoint: str) -> str:
     """Resolve the checkpoint directory.
@@ -54,6 +53,7 @@ def resolve_checkpoint_dir(checkpoint: str) -> str:
     else:
         raise FileNotFoundError(f"{ckpt_dir} has no config.json or pretrained_model/config.json")
 
+
 def policy_state_action_layout_from_checkpoint(checkpoint_dir: str) -> PolicyStateActionLayout:
     """Load the checkpoint policy state-action layout.
 
@@ -70,9 +70,7 @@ def policy_state_action_layout_from_checkpoint(checkpoint_dir: str) -> PolicySta
 
     # Validate the checkpoint io layout
     missing = [
-        key
-        for key in ("joint_names", "state_blocks", "action_blocks")
-        if not checkpoint_layout.get(key)
+        key for key in ("joint_names", "state_blocks", "action_blocks") if not checkpoint_layout.get(key)
     ]
     if missing:
         raise ValueError(f"training_metadata.json io block is missing {missing}")
@@ -86,6 +84,7 @@ def policy_state_action_layout_from_checkpoint(checkpoint_dir: str) -> PolicySta
     _validate_policy_state_action_layout(policy_io_layout)
 
     return policy_io_layout
+
 
 def load_checkpoint_metadata(checkpoint_dir: str) -> dict:
     """Load checkpoint metadata.
@@ -101,7 +100,7 @@ def load_checkpoint_metadata(checkpoint_dir: str) -> dict:
     # Check if the training metadata file exists
     if not os.path.isfile(training_metadata):
         return {}
-    
+
     # Load the training metadata
     with open(training_metadata, encoding="utf-8") as metadata_file:
         metadata = json.load(metadata_file)
@@ -111,6 +110,7 @@ def load_checkpoint_metadata(checkpoint_dir: str) -> dict:
         raise ValueError(f"{training_metadata} is not a JSON object")
 
     return metadata
+
 
 def _validate_policy_state_action_layout(layout: PolicyStateActionLayout) -> None:
     """Reject duplicate names and unknown blocks."""
@@ -126,6 +126,7 @@ def _validate_policy_state_action_layout(layout: PolicyStateActionLayout) -> Non
             raise ValueError(f"unsupported {block_group} block(s) {unknown}")
         if len(set(blocks)) != len(blocks):
             raise ValueError(f"duplicate {block_group} blocks {list(blocks)}")
+
 
 def resize_image_with_pad(image: np.ndarray, target_height: int, target_width: int) -> np.ndarray:
     """Resize an image into a target frame.
@@ -158,6 +159,7 @@ def resize_image_with_pad(image: np.ndarray, target_height: int, target_width: i
     canvas[offset_y : offset_y + resized_height, offset_x : offset_x + resized_width] = resized
     return canvas
 
+
 def build_observation_state(
     joint_state_values: Mapping[str, Sequence[float]],
     joint_state_types: Sequence[str],
@@ -177,6 +179,7 @@ def build_observation_state(
     ]
     return np.concatenate(ordered_joint_state_values)
 
+
 def map_joint_names(names: Sequence[str], source_prefix: str, target_prefix: str) -> list[str]:
     """Rename joints by replacing a prefix.
 
@@ -195,6 +198,7 @@ def map_joint_names(names: Sequence[str], source_prefix: str, target_prefix: str
             raise ValueError(f"joint {text!r} does not start with {source_prefix!r}")
         mapped.append(target_prefix + text[len(source_prefix) :])
     return mapped
+
 
 def build_action(action: np.ndarray, joint_count: int, action_types: Sequence[str]) -> dict[str, np.ndarray]:
     """Build action values by type from a packed action.

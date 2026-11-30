@@ -10,8 +10,7 @@ import sys
 from pathlib import Path
 
 import questionary
-import yaml
-
+import yaml  # type: ignore[import-untyped]
 from _runner_common import CONTROL_SSH_KEY, control_can_ssh_to_target, require_control_ssh_key
 
 SCRIPT_DIR = Path(__file__).parent
@@ -68,10 +67,7 @@ def main() -> None:
 
         print(f"Verifying SSH to kinetic@{ansible_host}...")
         if not control_can_ssh_to_target(ansible_host):
-            raise RuntimeError(
-                f"SSH preflight failed for kinetic@{ansible_host} "
-                f"({CONTROL_SSH_KEY})."
-            )
+            raise RuntimeError(f"SSH preflight failed for kinetic@{ansible_host} ({CONTROL_SSH_KEY}).")
         print("SSH reachability OK.\n")
         sys.exit(run_playbook().returncode)
     except KeyboardInterrupt:

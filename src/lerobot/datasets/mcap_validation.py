@@ -19,8 +19,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from mcap.exceptions import McapError
 import numpy as np
+from mcap.exceptions import McapError
 
 from .mcap_depth import (
     CameraParameters,
@@ -29,9 +29,9 @@ from .mcap_depth import (
     validate_depth_image_dims,
 )
 from .mcap_episodes import (
+    decode_topic_messages,
     episode_identifier,
     find_episode_paths,
-    decode_topic_messages,
     read_message_timestamps,
 )
 from .mcap_topics import load_mcap_topics
@@ -42,7 +42,7 @@ MARKDOWN_REPORT_FILE_NAME = "report.md"
 
 
 class Severity(str, Enum):
-    PASS = "pass"
+    PASS = "pass"  # nosec B105 - severity label, not a password
     WARNING = "warning"
     CRITICAL = "critical"
 
@@ -95,7 +95,7 @@ class EpisodeReport:
     def severity(self) -> Severity:
         return max(
             (issue.severity for issue in self.all_issues),
-            key=SEVERITY_RANK.get,
+            key=lambda severity: SEVERITY_RANK[severity],
             default=Severity.PASS,
         )
 
@@ -121,6 +121,8 @@ def validate_session(config: McapValidationConfig) -> list[EpisodeReport]:
 
 
 def load_depth_camera(config: McapValidationConfig) -> CameraParameters | None:
+    if config.d405_depth_intrinsics_path is None:
+        return None
     return load_camera_parameters_from_intrinsics_yaml(Path(config.d405_depth_intrinsics_path).expanduser())
 
 
@@ -217,7 +219,6 @@ def build_topic_report(
 def validate_depth_topics(
     mcap_path: Path, depth_camera: CameraParameters | None, depth_topics: list[str]
 ) -> list[Issue]:
-
     if not depth_topics:
         return []
 
@@ -241,7 +242,7 @@ def flag_topic_hz_degradation(episode_reports: list[EpisodeReport], fps_toleranc
     topics = [topic_report.topic for topic_report in reference.topics]
 
     # Check the hz for each topic across all episodes
-    for topic_index, topic in enumerate(topics):
+    for topic_index, _topic in enumerate(topics):
         rates = [
             report.topics[topic_index].mean_rate_hz
             for report in episode_reports

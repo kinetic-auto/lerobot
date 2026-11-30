@@ -37,14 +37,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from lerobot.utils.io_utils import load_json, write_json
+from lerobot.utils.io_utils import JsonLike, load_json, write_json
 
 if TYPE_CHECKING:
     from lerobot.configs.train import TrainPipelineConfig
 
 logger = logging.getLogger(__name__)
 
-SLACK_TOKEN_ENV = "SLACK_BOT_TOKEN"
+SLACK_TOKEN_ENV = "SLACK_BOT_TOKEN"  # nosec B105 - env var name, not a secret
 SLACK_CHANNEL_ENV = "SLACK_CHANNEL"
 THREAD_FILENAME = "slack_thread.json"
 _FILE_READY_ATTEMPTS = 5
@@ -69,7 +69,7 @@ MonitorRow = tuple[str, str] | tuple[str, str, str]
 def git_sha() -> str | None:
     """Short HEAD of the working tree, or None when git is unavailable."""
     try:
-        sha = subprocess.check_output(
+        sha = subprocess.check_output(  # nosec B607 - system git on PATH
             ["git", "rev-parse", "--short", "HEAD"],
             stderr=subprocess.DEVNULL,
             text=True,
@@ -111,9 +111,7 @@ def _s3_console_url(s3_uri: str) -> str:
     if not bucket:
         return s3_uri
     prefix = quote(f"{key.rstrip('/')}/" if key else "", safe="/")
-    return (
-        f"https://s3.console.aws.amazon.com/s3/buckets/{bucket}?region={_AWS_REGION}&prefix={prefix}"
-    )
+    return f"https://s3.console.aws.amazon.com/s3/buckets/{bucket}?region={_AWS_REGION}&prefix={prefix}"
 
 
 def _row_parts(row: MonitorRow) -> tuple[str, str, str | None]:
@@ -724,7 +722,7 @@ class TrainMonitor:
             self._plot_file_id = str(plot_file_id)
 
     def _write_thread(self) -> None:
-        payload: dict[str, str | None] = {
+        payload: dict[str, JsonLike] = {
             "thread_ts": self.thread_ts,
             "channel": self.channel,
         }

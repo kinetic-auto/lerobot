@@ -19,7 +19,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import yaml
+import yaml  # type: ignore[import-untyped]
 
 COMPRESSED_DEPTH_HEADER_BYTES = 12
 RAW_DEPTH_FORMAT_PREFIX = "16UC1"
@@ -80,12 +80,8 @@ def load_optical_frame_wrt_camera_link(intrinsics_path: Path) -> np.ndarray:
 
     # static_transforms convention: angles in degrees, translations in meters, R = Rz(yaw) Ry(pitch) Rx(roll)
     roll, pitch, yaw = np.radians([pose["roll"], pose["pitch"], pose["yaw"]])
-    rx = np.array(
-        [[1, 0, 0], [0, np.cos(roll), -np.sin(roll)], [0, np.sin(roll), np.cos(roll)]]
-    )
-    ry = np.array(
-        [[np.cos(pitch), 0, np.sin(pitch)], [0, 1, 0], [-np.sin(pitch), 0, np.cos(pitch)]]
-    )
+    rx = np.array([[1, 0, 0], [0, np.cos(roll), -np.sin(roll)], [0, np.sin(roll), np.cos(roll)]])
+    ry = np.array([[np.cos(pitch), 0, np.sin(pitch)], [0, 1, 0], [-np.sin(pitch), 0, np.cos(pitch)]])
     rz = np.array([[np.cos(yaw), -np.sin(yaw), 0], [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
 
     optical_frame_wrt_camera_link = np.eye(4)

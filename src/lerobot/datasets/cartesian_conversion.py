@@ -1957,9 +1957,12 @@ def _write_conversion_manifest(
     ).reshape(-1)
     converted_episode_indices, frame_counts = np.unique(episode_indices, return_counts=True)
     source_episode_identifiers = _read_source_episode_identifiers(source_dataset)
-    converted_episodes = []
+    converted_episodes: list[dict[str, object]] = []
     for episode_index, frame_count in zip(converted_episode_indices, frame_counts, strict=True):
-        converted_episode = {"episode_index": int(episode_index), "frame_count": int(frame_count)}
+        converted_episode: dict[str, object] = {
+            "episode_index": int(episode_index),
+            "frame_count": int(frame_count),
+        }
         if source_episode_identifiers is not None:
             converted_episode = {
                 "episode_id": source_episode_identifiers[int(episode_index)],

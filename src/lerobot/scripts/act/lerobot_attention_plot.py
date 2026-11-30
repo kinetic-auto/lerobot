@@ -788,10 +788,7 @@ def overlay_attention(image_uint8: np.ndarray, attention_map: np.ndarray, alpha:
     flat = np.asarray(attention_map, dtype=np.float32)
     low = float(flat.min())
     high = float(flat.max())
-    if high > low:
-        normalized = (flat - low) / (high - low)
-    else:
-        normalized = np.zeros_like(flat)
+    normalized = (flat - low) / (high - low) if high > low else np.zeros_like(flat)
     height, width = image_uint8.shape[:2]
     upsampled = torch.nn.functional.interpolate(
         torch.from_numpy(normalized)[None, None],

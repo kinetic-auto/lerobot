@@ -253,4 +253,6 @@ def _update_joint_origin(joint: ET.Element, link_calibration: dict[str, float]) 
     if origin is None:
         origin = ET.SubElement(joint, "origin")
     origin.attrib["xyz"] = " ".join(repr(float(link_calibration[key])) for key in _CALIBRATION_POSITION_KEYS)
-    origin.attrib["rpy"] = " ".join(repr(float(link_calibration[key])) for key in _CALIBRATION_ORIENTATION_KEYS)
+    origin.attrib["rpy"] = " ".join(
+        repr(float(link_calibration[key])) for key in _CALIBRATION_ORIENTATION_KEYS
+    )

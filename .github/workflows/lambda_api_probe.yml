@@ -66,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./scripts/lambda_cloud.sh
-          ./scripts/lambda_cloud.sh resolve --gpus 4 --instance-type auto
+          ./scripts/lambda_cloud.sh resolve --gpus 8 --instance-type auto
 
   list-instances:
     name: List instances

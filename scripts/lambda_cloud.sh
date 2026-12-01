@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Talk to the Lambda Cloud API for one single-GPU on-demand instance.
+# Talk to the Lambda Cloud API for one on-demand GPU instance.
 # Does not SSH, sync a dataset, or start training.
 #
 #   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh list-types
 #   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh resolve
-#   # --instance-type defaults to auto: cheapest pair, then closest to AWS us-west-1
+#   # --instance-type defaults to auto: cheapest gpu_Nx_* pair for --gpus N,
+#   # then closest to AWS us-west-1. --gpus defaults to 1.
 #   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh launch \
 #     --ssh-key-name <name>
 #   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh status --instance-id <id>
@@ -12,14 +13,15 @@
 #
 # Operations: list-types, list-instances, list-ssh-keys, resolve, launch, status, terminate
 #
-# Launch refuses any instance type other than gpu_1x_*. The image is omitted so
-# Lambda uses the default Lambda Stack image. Launch returns once the instance
-# has a public IP. It does not wait for status=active. The caller SSHes to
-# decide the box is usable. The instance is left running.
+# Launch refuses any instance type other than gpu_Nx_* for the requested --gpus.
+# The image is omitted so Lambda uses the default Lambda Stack image. Launch
+# returns once the instance has a public IP. It does not wait for status=active.
+# The caller SSHes to decide the box is usable. The instance is left running.
 #
 # Environment:
 #   LAMBDA_CLOUD_API_KEY   Lambda Cloud API key (Bearer token). Never printed.
 #   GITHUB_RUN_ID    Stored on the instance as the github-run tag when set.
+#   GPU_COUNT        Default GPU count when --gpus is omitted (default: 1).
 
 set -euo pipefail
 
@@ -54,6 +56,7 @@ REGION=""
 SSH_KEY_NAME=""
 INSTANCE_ID=""
 INSTANCE_NAME="lerobot-train"
+GPU_COUNT="${GPU_COUNT:-1}"
 HTTP_CODE=""
 RESPONSE_BODY=""
 
@@ -79,9 +82,47 @@ require_tools() {
     command -v jq >/dev/null || die "jq is required"
 }
 
-require_single_gpu() {
-    [[ "${INSTANCE_TYPE}" =~ ^gpu_1x_[a-z0-9_]+$ ]] || \
-        die "instance type must be a single GPU (gpu_1x_*); got '${INSTANCE_TYPE}'"
+gpu_type_pattern() {
+    printf '^gpu_%sx_[a-z0-9_]+$' "${GPU_COUNT}"
+}
+
+gpus_from_instance_type() {
+    local type=$1
+    [[ "${type}" =~ ^gpu_([0-9]+)x_[a-z0-9_]+$ ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+require_gpu_count() {
+    [[ "${GPU_COUNT}" =~ ^[1-9][0-9]*$ ]] || \
+        die "--gpus must be a positive integer; got '${GPU_COUNT}'"
+}
+
+require_matching_gpu_type() {
+    local expected actual
+    require_gpu_count
+    [[ "${INSTANCE_TYPE}" =~ ^gpu_[0-9]+x_[a-z0-9_]+$ ]] || \
+        die "instance type must be gpu_Nx_* for N=${GPU_COUNT}; got '${INSTANCE_TYPE}'"
+    actual="$(gpus_from_instance_type "${INSTANCE_TYPE}")" || \
+        die "instance type must be gpu_Nx_* for N=${GPU_COUNT}; got '${INSTANCE_TYPE}'"
+    expected="${GPU_COUNT}"
+    [[ "${actual}" == "${expected}" ]] || \
+        die "instance type ${INSTANCE_TYPE} has ${actual} GPU(s) but --gpus=${expected}"
+}
+
+# When the caller pins an explicit type, take its GPU count as authoritative
+# unless --gpus already disagrees.
+sync_gpus_with_instance_type() {
+    local actual
+    [[ "${INSTANCE_TYPE}" != "auto" && -n "${INSTANCE_TYPE}" ]] || return 0
+    actual="$(gpus_from_instance_type "${INSTANCE_TYPE}")" || \
+        die "instance type must be gpu_Nx_*; got '${INSTANCE_TYPE}'"
+    if [[ "${GPU_COUNT}" != "${actual}" ]]; then
+        # Keep an explicit --gpus mismatch as an error; otherwise inherit N from the type.
+        if [[ -n "${GPU_COUNT_SET:-}" ]]; then
+            die "instance type ${INSTANCE_TYPE} has ${actual} GPU(s) but --gpus=${GPU_COUNT}"
+        fi
+        GPU_COUNT="${actual}"
+    fi
 }
 
 require_instance_id() {
@@ -198,18 +239,22 @@ list_ssh_keys() {
 
 # One TSV row per eligible pair, already sorted:
 # type, region, price_cents_per_hour, rank, description.
-# INSTANCE_TYPE=auto and an empty REGION consider every gpu_1x_* region with
-# capacity. A set type or region narrows the rows. Sort is price, proximity
-# to AWS us-west-1, type name, then region name.
+# INSTANCE_TYPE=auto and an empty REGION consider every gpu_Nx_* region with
+# capacity for the requested GPU_COUNT. A set type or region narrows the rows.
+# Sort is price, proximity to AWS us-west-1, type name, then region name.
 ranked_candidates() {
     local body=$1
+    local pattern
+    require_gpu_count
+    pattern="$(gpu_type_pattern)"
     jq -r \
         --arg type "${INSTANCE_TYPE}" \
         --arg region "${REGION}" \
+        --arg pattern "${pattern}" \
         --argjson ranks "${REGION_RANKS}" '
         .data
         | to_entries
-        | map(select(.key | test("^gpu_1x_[a-z0-9_]+$")))
+        | map(select(.key | test($pattern)))
         | map(select(if $type == "auto" or $type == "" then true else .key == $type end))
         | map(
             . as $entry
@@ -242,9 +287,9 @@ die_no_candidate() {
         die "no capacity for ${INSTANCE_TYPE}"
     fi
     if [[ -n "${REGION}" ]]; then
-        die "no single-GPU capacity in ${REGION}"
+        die "no ${GPU_COUNT}-GPU capacity in ${REGION}"
     fi
-    die "no single-GPU instance type has capacity"
+    die "no ${GPU_COUNT}-GPU instance type has capacity"
 }
 
 # When either side is unset, take the first ranked pair. Both set leaves the
@@ -259,7 +304,7 @@ resolve_instance_type() {
         die_no_candidate "${body}"
     fi
     IFS=$'\t' read -r INSTANCE_TYPE REGION price rank _ <<<"${lines[0]}"
-    log "selected ${INSTANCE_TYPE} in ${REGION} at ${price} cents/hour rank=${rank}"
+    log "selected ${GPU_COUNT}-GPU ${INSTANCE_TYPE} in ${REGION} at ${price} cents/hour rank=${rank}"
 }
 
 # Print the ranked pairs and the winner. Does not launch.
@@ -267,8 +312,10 @@ resolve_selection() {
     local body line type region price rank description
     local -a lines
     local n=0
+    sync_gpus_with_instance_type
+    require_gpu_count
     if [[ "${INSTANCE_TYPE}" != "auto" ]]; then
-        require_single_gpu
+        require_matching_gpu_type
     fi
     body=$(api GET /instance-types)
     mapfile -t lines < <(ranked_candidates "${body}")
@@ -282,9 +329,9 @@ resolve_selection() {
             "${n}" "${type}" "${region}" "${price}" "${rank}" "${description}"
     done
     IFS=$'\t' read -r type region price rank description <<<"${lines[0]}"
-    printf 'instance_type=%s\nregion=%s\nprice_cents_per_hour=%s\nrank=%s\ndescription=%s\n' \
-        "${type}" "${region}" "${price}" "${rank}" "${description}"
-    log "resolved ${type} in ${region}; not launching"
+    printf 'gpus=%s\ninstance_type=%s\nregion=%s\nprice_cents_per_hour=%s\nrank=%s\ndescription=%s\nnum_processes=%s\n' \
+        "${GPU_COUNT}" "${type}" "${region}" "${price}" "${rank}" "${description}" "${GPU_COUNT}"
+    log "resolved ${GPU_COUNT}-GPU ${type} in ${region}; not launching"
 }
 
 load_instance_type() {
@@ -316,8 +363,10 @@ launch_instance() {
     [[ ${#INSTANCE_NAME} -le 64 ]] || die "instance name must be 64 characters or fewer"
     require_api_key
     require_tools
+    sync_gpus_with_instance_type
+    require_gpu_count
     resolve_instance_type
-    require_single_gpu
+    require_matching_gpu_type
     load_instance_type
 
     payload=$(jq -n \
@@ -326,21 +375,26 @@ launch_instance() {
         --arg key "${SSH_KEY_NAME}" \
         --arg name "${INSTANCE_NAME}" \
         --arg run "${GITHUB_RUN_ID:-local}" \
+        --arg gpus "${GPU_COUNT}" \
         '{
             region_name: $region,
             instance_type_name: $type,
             ssh_key_names: [$key],
             name: $name,
-            tags: [{key: "github-run", value: $run}]
+            tags: [
+                {key: "github-run", value: $run},
+                {key: "gpus", value: $gpus}
+            ]
         }')
 
-    log "launching ${INSTANCE_TYPE} in ${REGION} as ${INSTANCE_NAME}"
+    log "launching ${GPU_COUNT}-GPU ${INSTANCE_TYPE} in ${REGION} as ${INSTANCE_NAME}"
     body=$(api POST /instance-operations/launch "${payload}")
     instance_id=$(jq -r '.data.instance_ids[0] // empty' <<<"${body}")
     [[ -n "${instance_id}" && $(jq -r '.data.instance_ids | length' <<<"${body}") == "1" ]] || \
         die "expected one instance id from launch"
     log "launched instance_id=${instance_id}"
     poll_until_ready "${instance_id}"
+    printf 'gpus=%s\nnum_processes=%s\n' "${GPU_COUNT}" "${GPU_COUNT}"
 }
 
 poll_until_ready() {
@@ -429,6 +483,12 @@ while [[ $# -gt 0 ]]; do
             INSTANCE_TYPE=$2
             shift 2
             ;;
+        --gpus)
+            [[ $# -ge 2 ]] || die "--gpus requires a value"
+            GPU_COUNT=$2
+            GPU_COUNT_SET=1
+            shift 2
+            ;;
         --region)
             [[ $# -ge 2 ]] || die "--region requires a value"
             REGION=$2
@@ -467,13 +527,17 @@ fi
 
 case "${OPERATION}" in
     resolve)
+        sync_gpus_with_instance_type
+        require_gpu_count
         if [[ "${INSTANCE_TYPE}" != "auto" ]]; then
-            require_single_gpu
+            require_matching_gpu_type
         fi
         ;;
     launch)
+        sync_gpus_with_instance_type
+        require_gpu_count
         if [[ "${INSTANCE_TYPE}" != "auto" ]]; then
-            require_single_gpu
+            require_matching_gpu_type
         fi
         [[ -n "${SSH_KEY_NAME}" ]] || die "--ssh-key-name is required for launch"
         [[ ${#INSTANCE_NAME} -le 64 ]] || die "instance name must be 64 characters or fewer"

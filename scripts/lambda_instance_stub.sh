@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Launch one Lambda GPU from the runner, pull kinetic-lerobot:latest onto it,
-# and sync one S3 dataset with the AWS CLI inside that image. Does not start
-# training. Does not terminate the instance. Does not build the image.
+# Launch one Lambda GPU instance from the runner, pull kinetic-lerobot:latest
+# onto it, and sync one S3 dataset with the AWS CLI inside that image. Does
+# not start training. Does not terminate the instance. Does not build the image.
 #
 # AWS keys are taken from the environment. The host uses them for one ECR
 # login, and the sync container receives them. They are not written to a
@@ -16,6 +16,7 @@
 #   AWS_SECRET_ACCESS_KEY    required; ECR login on the host, then the sync container
 #   AWS_DEFAULT_REGION       default us-west-1
 #   INSTANCE_TYPE            default auto
+#   GPU_COUNT                default 1; selects gpu_Nx_* when INSTANCE_TYPE=auto
 #   REGION                   default empty (closest region to AWS us-west-1)
 #   S3_URI                   dataset to sync
 
@@ -24,6 +25,7 @@ set -euo pipefail
 S3_URI="${S3_URI:-s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v2.2.0/}"
 AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-west-1}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-auto}"
+GPU_COUNT="${GPU_COUNT:-1}"
 REGION="${REGION:-}"
 SSH_USER="ubuntu"
 SSH_KEY_NAME="supertower"
@@ -144,16 +146,20 @@ launch_and_prepare() {
     launch_out="$(mktemp)"
     trap 'rm -f "${resolve_out}" "${launch_out}"' RETURN
 
-    log "resolving instance"
+    log "resolving ${GPU_COUNT}-GPU instance"
     "${repo}/scripts/lambda_cloud.sh" resolve \
+        --gpus "${GPU_COUNT}" \
         --instance-type "${INSTANCE_TYPE}" \
         --region "${REGION}" | tee "${resolve_out}"
     instance_type="$(awk -F= '$1 == "instance_type" { print $2 }' "${resolve_out}" | tail -n 1)"
     region="$(awk -F= '$1 == "region" { print $2 }' "${resolve_out}" | tail -n 1)"
+    gpus="$(awk -F= '$1 == "gpus" { print $2 }' "${resolve_out}" | tail -n 1)"
     [[ -n "${instance_type}" && -n "${region}" ]] || die "resolve did not print instance_type and region"
+    [[ -n "${gpus}" ]] || gpus="${GPU_COUNT}"
 
-    log "launching ${instance_type} in ${region}"
+    log "launching ${gpus}-GPU ${instance_type} in ${region}"
     "${repo}/scripts/lambda_cloud.sh" launch \
+        --gpus "${gpus}" \
         --instance-type "${instance_type}" \
         --region "${region}" \
         --ssh-key-name "${SSH_KEY_NAME}" \
@@ -168,6 +174,8 @@ launch_and_prepare() {
     log "instance left running"
     printf 'instance_id=%s\n' "${instance_id}"
     printf 'ip=%s\n' "${ip}"
+    printf 'gpus=%s\n' "${gpus}"
+    printf 'num_processes=%s\n' "${gpus}"
     printf 'dataset=%s/datasets/%s\n' "${REMOTE_DATA_ROOT}" "$(dataset_name)"
     printf 'image=lerobot-train:latest\n'
 }

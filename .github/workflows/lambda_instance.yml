@@ -1,13 +1,19 @@
-# A push to feat/tensorboard-training, and a manual dispatch, launch one
-# Lambda GPU, pull kinetic-lerobot:latest onto it, and sync one S3 dataset
-# with the AWS CLI inside that image.
+# A manual dispatch launches one Lambda GPU instance, pulls
+# kinetic-lerobot:latest onto it, and syncs one S3 dataset with the AWS CLI
+# inside that image.
 # They do not build the image, start training, or terminate the instance.
 #
 # Launch returns when the instance has a public IP. SSH from this runner is
 # the ready check. The API status is not waited on.
 #
-# With no inputs, selection is the cheapest single-GPU pair, then the region
-# closest to AWS us-west-1.
+# Inputs:
+#   gpus           GPU count (1/2/4/8). With instance_type=auto, selects gpu_Nx_*.
+#   instance_type  gpu_Nx_* type, or auto for the cheapest matching pair, then
+#                  the region closest to AWS us-west-1.
+#   region         Region, or empty for the closest region to AWS us-west-1.
+#
+# GPU count matters for later training: accelerate --num_processes should match
+# gpus. The stub prints gpus= and num_processes= after launch.
 #
 # Requires repository secrets:
 #   gh secret set LAMBDA_CLOUD_API_KEY --repo kinetic-auto/lerobot
@@ -31,8 +37,18 @@ on:
   #     - main
   workflow_dispatch:
     inputs:
+      gpus:
+        description: GPU count (selects gpu_Nx_* when instance_type=auto; must match an explicit type)
+        type: choice
+        required: true
+        default: "1"
+        options:
+          - "1"
+          - "2"
+          - "4"
+          - "8"
       instance_type:
-        description: gpu_1x_* type, or auto for the cheapest pair, then closest to AWS us-west-1
+        description: gpu_Nx_* type, or auto for the cheapest pair, then closest to AWS us-west-1
         type: string
         required: false
         default: auto
@@ -66,9 +82,10 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-west-1
+          GPU_COUNT: ${{ inputs.gpus }}
           INSTANCE_TYPE: ${{ inputs.instance_type || 'auto' }}
           REGION: ${{ inputs.region }}
         run: |
           set -euo pipefail
-          chmod +x ./scripts/lambda_instance_stub.sh
+          chmod +x ./scripts/lambda_instance_stub.sh ./scripts/lambda_cloud.sh
           ./scripts/lambda_instance_stub.sh

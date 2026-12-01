@@ -1,16 +1,21 @@
 # Read-only Lambda Cloud probes for the feature branch.
 # Does not launch, restart, or terminate instances.
 #
-# Runs on push because this branch has no pull request yet.
+# Runs on push to feat/tensorboard-training (not on main yet) and on manual
+# dispatch. The resolve job verifies auto instance selection for one GPU
+# count: it ranks gpu_Nx_* capacity by price and proximity to AWS us-west-1
+# and prints the winner without launching. Change --gpus between commits to
+# probe 1, then 2, then 4.
+#
 # Requires the repository secret LAMBDA_CLOUD_API_KEY:
 #   gh secret set LAMBDA_CLOUD_API_KEY --repo kinetic-auto/lerobot
 
 name: Lambda API probe
 
 on:
-  # push:
-  #   branches:
-  #     - feat/tensorboard-training
+  push:
+    branches:
+      - feat/tensorboard-training
   workflow_dispatch:
 
 concurrency:
@@ -46,6 +51,22 @@ jobs:
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
         run: ./scripts/lambda_cloud.sh list-types
+
+  resolve:
+    name: Resolve GPU selection
+    needs: require-key
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve auto instance type
+        env:
+          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+          chmod +x ./scripts/lambda_cloud.sh
+          ./scripts/lambda_cloud.sh resolve --gpus 1 --instance-type auto
 
   list-instances:
     name: List instances

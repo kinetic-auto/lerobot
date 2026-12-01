@@ -19,12 +19,13 @@ import copy
 import logging
 import shutil
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import Any, TypedDict
 
 import datasets
 import numpy as np
 import pandas as pd
 import tqdm
+from typing_extensions import NotRequired
 
 from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
 
@@ -440,7 +441,7 @@ def aggregate_datasets(
 
         # Clear the src_to_dst mapping after processing each source dataset
         # to avoid interference between different source datasets
-        data_idx.pop("src_to_dst", None)  # type: ignore[misc]
+        data_idx.pop("src_to_dst", None)
 
         dst_meta.info.total_episodes += src_meta.total_episodes
         dst_meta.info.total_frames += src_meta.total_frames

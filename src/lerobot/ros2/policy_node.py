@@ -16,7 +16,7 @@
 import sys
 import traceback
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2 as cv
 import numpy as np
@@ -57,13 +57,13 @@ DEFAULT_CAMERA_TOPICS = [
 
 @dataclass
 class LoadedPolicy:
-    """Policy, processors, and the layout needed for one tick."""
-
+    """Policy, processors, and the layout needed for one tick.
+    """
     policy: Any
     preprocessor: Any
     postprocessor: Any
     layout: Any
-    image_sizes: dict[str, tuple[int, int]]
+    image_sizes: Dict[str, Tuple[int, int]]
     task: str
     checkpoint_dir: str
 
@@ -75,12 +75,18 @@ class LerobotPolicyNode(Node):
         # Declare parameters
         checkpoint = self._declare_required_text_parameter("checkpoint")
         self._device = self._declare_text_parameter("device", DEFAULT_DEVICE)
-        control_frequency = self._declare_float_parameter("control_frequency", DEFAULT_CONTROL_FREQUENCY)
+        control_frequency = self._declare_float_parameter(
+            "control_frequency", DEFAULT_CONTROL_FREQUENCY
+        )
         self._observation_timeout_seconds = self._declare_float_parameter(
             "observation_timeout_seconds", DEFAULT_OBSERVATION_TIMEOUT_SECONDS
         )
-        self._robot_prefix = self._declare_text_parameter("robot_joint_prefix", DEFAULT_ROBOT_JOINT_PREFIX)
-        self._model_prefix = self._declare_text_parameter("model_joint_prefix", DEFAULT_MODEL_JOINT_PREFIX)
+        self._robot_prefix = self._declare_text_parameter(
+            "robot_joint_prefix", DEFAULT_ROBOT_JOINT_PREFIX
+        )
+        self._model_prefix = self._declare_text_parameter(
+            "model_joint_prefix", DEFAULT_MODEL_JOINT_PREFIX
+        )
         self._task_parameter = self._declare_text_parameter("task", "")
         action_step_count = int(self._declare_float_parameter("n_action_steps", 0.0))
         if control_frequency <= 0:
@@ -99,9 +105,9 @@ class LerobotPolicyNode(Node):
         self._image_sizes = ckpt_policy.image_sizes
         self._task = ckpt_policy.task
 
-        self._joint_state: JointState | None = None
-        self._images: dict[str, tuple[bytes, Any]] = {}
-        self._decoded: dict[str, tuple[bytes, np.ndarray]] = {}
+        self._joint_state: Optional[JointState] = None
+        self._images: Dict[str, Tuple[bytes, Any]] = {}
+        self._decoded: Dict[str, Tuple[bytes, np.ndarray]] = {}
 
         # Subscribe to cameras and joint states.
         reliable = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
@@ -156,7 +162,8 @@ class LerobotPolicyNode(Node):
         self.get_logger().info(f"Tick rate: {control_frequency} Hz")
 
     def _declare_required_text_parameter(self, name: str) -> str:
-        """Declare a text parameter that must be set."""
+        """Declare a text parameter that must be set.
+        """
         self.declare_parameter(name, "")
         value = str(self.get_parameter(name).value)
         if not value:
@@ -164,22 +171,28 @@ class LerobotPolicyNode(Node):
         return value
 
     def _declare_text_parameter(self, name: str, default: str) -> str:
-        """Declare a text parameter and return its value."""
+        """Declare a text parameter and return its value.
+        """
         self.declare_parameter(name, default)
         return str(self.get_parameter(name).value)
 
     def _declare_float_parameter(self, name: str, default: float) -> float:
-        """Declare a float parameter and return its value."""
+        """Declare a float parameter and return its value.
+        """
         self.declare_parameter(name, default)
         return float(self.get_parameter(name).value)
 
-    def _declare_string_list_parameter(self, name: str, default: list[str] | None = None) -> list[str]:
-        """Declare a string-list parameter and drop empty entries."""
+    def _declare_string_list_parameter(
+        self, name: str, default: Optional[List[str]] = None
+    ) -> List[str]:
+        """Declare a string-list parameter and drop empty entries.
+        """
         self.declare_parameter(name, default if default is not None else [""])
         return [str(item) for item in self.get_parameter(name).value if str(item)]
 
     def _load_policy(self, checkpoint: str, action_step_count: int, task: str) -> LoadedPolicy:
-        """Load the checkpoint, processors, and policy state-action layout."""
+        """Load the checkpoint, processors, and policy state-action layout.
+        """
         # Check if the device is available
         if self._device.startswith("cuda") and not torch.cuda.is_available():
             raise RuntimeError(f"device is {self._device} but CUDA is not available")
@@ -216,7 +229,9 @@ class LerobotPolicyNode(Node):
         if action_step_count > 0:
             chunk_size = getattr(policy.config, "chunk_size", None)
             if chunk_size is not None and action_step_count > int(chunk_size):
-                raise ValueError(f"n_action_steps {action_step_count} is larger than chunk_size {chunk_size}")
+                raise ValueError(
+                    f"n_action_steps {action_step_count} is larger than chunk_size {chunk_size}"
+                )
             policy.config.n_action_steps = int(action_step_count)
 
         # Warm up the policy
@@ -236,7 +251,8 @@ class LerobotPolicyNode(Node):
         )
 
     def _validate_state_and_action_lengths(self, config: Any, layout: Any) -> None:
-        """Reject a layout whose state or action length differs from the checkpoint."""
+        """Reject a layout whose state or action length differs from the checkpoint.
+        """
         state = config.input_features.get("observation.state")
         if state is not None:
             expected = int(state.shape[0])
@@ -257,8 +273,9 @@ class LerobotPolicyNode(Node):
                     f"but the checkpoint expects {expected}"
                 )
 
-    def _get_image_sizes(self, config: Any) -> dict[str, tuple[int, int]]:
-        """Map each checkpoint camera name to its height and width."""
+    def _get_image_sizes(self, config: Any) -> Dict[str, Tuple[int, int]]:
+        """Map each checkpoint camera name to its height and width.
+        """
         sizes = {}
         prefix = OBS_IMAGES + "."
         for key, feature in config.input_features.items():
@@ -271,23 +288,25 @@ class LerobotPolicyNode(Node):
                 height, width = shape[0], shape[1]
             else:
                 raise ValueError(f"unsupported image shape for {key}: {shape}")
-            sizes[str(key)[len(prefix) :]] = (height, width)
+            sizes[str(key)[len(prefix):]] = (height, width)
         if not sizes:
             raise ValueError("checkpoint has no observation.images features")
         return sizes
 
     def _warmup_policy(self, policy: Any) -> None:
-        """warm up the policy before the first prediction."""
+        """warm up the policy before the first prediction.
+        """
         policy.reset()
 
     def _subscribe_cameras(
         self,
-        camera_names: list[str],
-        camera_topics: list[str],
+        camera_names: List[str],
+        camera_topics: List[str],
         message_type: type,
         quality_of_service: Any,
-    ) -> list[Any]:
-        """Subscribe to each camera the checkpoint requires."""
+    ) -> List[Any]:
+        """Subscribe to each camera the checkpoint requires.
+        """
         if len(camera_names) != len(camera_topics):
             raise ValueError(
                 f"camera_names ({len(camera_names)}) and camera_topics "
@@ -296,10 +315,14 @@ class LerobotPolicyNode(Node):
         topics = dict(zip(camera_names, camera_topics, strict=True))
         for name in camera_names:
             if name not in self._image_sizes:
-                self.get_logger().info(f"Camera {name} is not in the checkpoint input features; ignoring it")
+                self.get_logger().info(
+                    f"Camera {name} is not in the checkpoint input features; ignoring it"
+                )
         missing = [name for name in self._image_sizes if name not in topics]
         if missing:
-            raise ValueError(f"checkpoint cameras {missing} have no entry in camera_names/camera_topics")
+            raise ValueError(
+                f"checkpoint cameras {missing} have no entry in camera_names/camera_topics"
+            )
         subscriptions = []
         for name in self._image_sizes:
             subscriptions.append(
@@ -313,20 +336,21 @@ class LerobotPolicyNode(Node):
         return subscriptions
 
     def _handle_img_callback(self, name: str, message: CompressedImage) -> None:
-        """Store the latest compressed frame for one camera."""
+        """Store the latest compressed frame for one camera.
+        """
         self._images[name] = (bytes(message.data), self.get_clock().now())
         self.get_logger().debug(f"Received frame from camera '{name}' ({len(message.data)} bytes)")
 
     def _handle_joint_state_callback(self, message: JointState) -> None:
-        """Store the latest joint state."""
+        """Store the latest joint state.
+        """
         self._joint_state = message
         joint_names = [str(name) for name in message.name]
         self.get_logger().debug(f"Received joint state ({len(joint_names)} joints)")
 
-    def _handle_reset_callback(
-        self, _request: Trigger.Request, response: Trigger.Response
-    ) -> Trigger.Response:
-        """Clear the policy, processors, and cached observations."""
+    def _handle_reset_callback(self, _request: Trigger.Request, response: Trigger.Response) -> Trigger.Response:
+        """Clear the policy, processors, and cached observations.
+        """
         try:
             # Reset the node state
             self._policy.reset()
@@ -348,7 +372,8 @@ class LerobotPolicyNode(Node):
         return response
 
     def _handle_tick_callback(self) -> None:
-        """Predict one action and publish it."""
+        """Predict one action and publish it.
+        """
         # Wait for the cameras
         if any(name not in self._images for name in self._image_sizes):
             missing = [name for name in self._image_sizes if name not in self._images]
@@ -382,17 +407,19 @@ class LerobotPolicyNode(Node):
             return
 
     def _warn_on_stale_cameras(self) -> None:
-        """Log when a stored camera frame is older than the timeout."""
+        """Log when a stored camera frame is older than the timeout.
+        """
         now = self.get_clock().now()
         for name, (_payload, received_at) in self._images.items():
             elapsed_duration = (now - received_at).nanoseconds / 1e9
             if elapsed_duration > self._observation_timeout_seconds:
                 self.get_logger().warning(f"Camera {name} is {elapsed_duration:.2f}s old")
 
-    def _log_observation(self, observation: dict[str, np.ndarray]) -> None:
-        """Log the image summary and joint state used for one prediction."""
+    def _log_observation(self, observation: Dict[str, np.ndarray]) -> None:
+        """Log the image summary and joint state used for one prediction.
+        """
         now = self.get_clock().now()
-
+        
         # Images
         image_logs = []
         for name in self._image_sizes:
@@ -413,15 +440,18 @@ class LerobotPolicyNode(Node):
         )
 
     def _log_action(self, action: Any) -> None:
-        """Log the action vector from one prediction."""
+        """Log the action vector from one prediction.
+        """
         action_values = np.asarray(action.detach().cpu().numpy()).reshape(-1)
         self.get_logger().info(
-            f"Predicted action {np.array2string(action_values, precision=6, floatmode='fixed')}"
+            "Predicted action "
+            f"{np.array2string(action_values, precision=6, floatmode='fixed')}"
         )
 
-    def _build_observation(self) -> dict[str, np.ndarray]:
-        """Pack the latest images and joint values into a policy observation."""
-        observation: dict[str, np.ndarray] = {}
+    def _build_observation(self) -> Dict[str, np.ndarray]:
+        """Pack the latest images and joint values into a policy observation.
+        """
+        observation: Dict[str, np.ndarray] = {}
 
         # Build the image observations
         for name, (height, width) in self._image_sizes.items():
@@ -446,7 +476,8 @@ class LerobotPolicyNode(Node):
         return observation
 
     def _decode_compressed_image(self, name: str, payload: bytes) -> np.ndarray:
-        """Decode one stored JPEG into an RGB image."""
+        """Decode one stored JPEG into an RGB image.
+        """
         # Check if the image is already decoded
         cached = self._decoded.get(name)
         if cached is not None and cached[0] is payload:
@@ -464,8 +495,9 @@ class LerobotPolicyNode(Node):
 
         return image
 
-    def _joint_block_in_model_order(self, joint_field: str) -> list[float]:
-        """Read one JointState field and return it in checkpoint joint order."""
+    def _joint_block_in_model_order(self, joint_field: str) -> List[float]:
+        """Read one JointState field and return it in checkpoint joint order.
+        """
         # Read the joint field values
         joint_field_values = list(getattr(self._joint_state, joint_field))
         robot_joint_names = [str(name) for name in self._joint_state.name]
@@ -495,7 +527,8 @@ class LerobotPolicyNode(Node):
         return values_in_checkpoint_order
 
     def _publish_policy_action(self, action: Any, stamp: Any) -> None:
-        """Publish the position and effort values as a JointState."""
+        """Publish the position and effort values as a JointState.
+        """
         # Build the action blocks
         blocks = build_action(
             action.detach().cpu().numpy(),
@@ -522,8 +555,9 @@ class LerobotPolicyNode(Node):
         # Publish the policy action
         self._action_publisher.publish(message)
 
-    def _predict_action(self, observation: dict[str, np.ndarray]) -> Any:
-        """Run one lerobot predict_action call."""
+    def _predict_action(self, observation: Dict[str, np.ndarray]) -> Any:
+        """Run one lerobot predict_action call.
+        """
         return predict_action(
             observation,
             self._policy,
@@ -535,14 +569,16 @@ class LerobotPolicyNode(Node):
         )
 
 
-def _requests_help(args: list[str] | None) -> bool:
-    """Return whether the process was started with a help flag."""
+def _requests_help(args: Optional[List[str]]) -> bool:
+    """Return whether the process was started with a help flag.
+    """
     command_arguments = sys.argv[1:] if args is None else args
     return any(argument in ("-h", "--help") for argument in command_arguments)
 
 
 def _print_usage() -> None:
-    """Print how to start the policy node."""
+    """Print how to start the policy node.
+    """
     print(
         "usage: lerobot-ros2-policy-node --help\n"
         "       lerobot-ros2-policy-node --ros-args -p checkpoint:=<directory> [-p device:=cuda]\n"
@@ -554,7 +590,7 @@ def _print_usage() -> None:
     )
 
 
-def main(args: list[str] | None = None) -> None:
+def main(args: Optional[List[str]] = None) -> None:
     if _requests_help(args):
         _print_usage()
         return

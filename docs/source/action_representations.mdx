@@ -185,6 +185,7 @@ On an end-effector dataset whose channels are named `ee.position.*` and `ee.orie
 
 `kinetic_act` can also take a history of states and images (`state_history_length`, `image_history_length`, `observation_history_stride`). With `use_relative_state_history=true`, every history step is expressed relative to the current step in the same way, as UMI does for its observations. The preprocessor order is:
 
+
 The relative actions read the absolute current state, so they run before the state history is made relative. The normalization statistics are recomputed on the relative values when training starts: the action statistics over every step of the chunk, the state statistics over every step of the history window. The six rotation channels are left unscaled.
 
 ### Combining relative actions with RTC

@@ -77,7 +77,5 @@ def resolve_vision_backbone(backbone: str) -> VisionBackbone:
         custom._value_ = (backbone, backbone, "pretrained")
         return custom
 
-    available_backbones = ", ".join(
-        sorted(candidate.backbone_name for candidate in (*ResNetBackbone, *DinoBackbone))
-    )
+    available_backbones = ", ".join(sorted(candidate.backbone_name for candidate in (*ResNetBackbone, *DinoBackbone)))
     raise ValueError(f"Unknown backbone {backbone!r}. Expected one of {available_backbones}.")

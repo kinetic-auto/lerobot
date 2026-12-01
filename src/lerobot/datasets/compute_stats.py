@@ -871,7 +871,6 @@ def compute_relative_action_chunk_stats(
             observation={OBS_STATE: states[chunk_starts]}, action=actions[chunk_frame_indices]
         )
         relative_actions = relative_actions_step(transition)[TransitionKey.ACTION]
-        assert isinstance(relative_actions, torch.Tensor)
         running_stats.update(relative_actions.reshape(-1, actions.shape[1]).numpy())
     logging.info(f"Relative action stats from {len(valid_starts)} chunks of {chunk_size} steps.")
     return running_stats.get_statistics()

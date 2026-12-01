@@ -17,7 +17,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml  # type: ignore[import-untyped]
+import yaml
 
 DEFAULT_MCAP_TOPICS_PATH = Path(__file__).parent / "config" / "mcap_conversion.yaml"
 ROBOT_STATE_NAME = "robot_state"

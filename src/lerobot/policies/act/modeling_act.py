@@ -348,9 +348,7 @@ class ACT(nn.Module):
                 # Note: The assumption here is that we are using a ResNet model (and hence layer4 is the final
                 # feature map).
                 # Note: The forward method of this returns a dict: {"feature_map": output}.
-                self.backbone = IntermediateLayerGetter(
-                    backbone_model, return_layers={"layer4": "feature_map"}
-                )
+                self.backbone = IntermediateLayerGetter(backbone_model, return_layers={"layer4": "feature_map"})
                 backbone_output_channels = backbone_model.fc.in_features
             if self.config.freeze_vision_backbone:
                 self.backbone.requires_grad_(False)

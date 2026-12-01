@@ -147,7 +147,7 @@ def convert_session(config: McapConversionConfig) -> None:
         depth_encoder=build_depth_encoder_config(config),
     )
 
-    converted_episodes: list[dict[str, object]] = []
+    converted_episodes = []
     try:
         for mcap_path in selected_paths:
             # Get the episode ID
@@ -278,7 +278,7 @@ def build_features(config: McapConversionConfig, state_names: list[str]) -> dict
     for feature_name in config.camera_feature_names:
         width, height = config.img_sizes[feature_name]
         is_depth = feature_name.endswith("_depth")
-        feature: dict[str, object] = {
+        feature = {
             "dtype": "video",
             "shape": (height, width, 1 if is_depth else 3),
             "names": IMAGE_CHANNEL_NAMES,
@@ -512,12 +512,7 @@ def decode_camera_observations(
         return
     decoders = {}
     for feature_name, frames in streams.camera_frames.items():
-        width, height = config.img_sizes[feature_name]
-        output_size: tuple[int, int] = (width, height)
-
-        def _decode_rgb(payload: bytes, size: tuple[int, int] = output_size) -> np.ndarray:
-            return decode_rgb_image(payload, size)
-
+        output_size = tuple(config.img_sizes[feature_name])
         if feature_name.endswith("_depth"):
             decoder = depth_frame_decoder(
                 streams.depth_alignment,
@@ -526,7 +521,7 @@ def decode_camera_observations(
                 config.valid_depth_range_meters,
             )
         else:
-            decoder = LatestMessageDecoder(_decode_rgb)
+            decoder = LatestMessageDecoder(lambda payload, size=output_size: decode_rgb_image(payload, size))
         decoders[f"{OBS_IMAGES}.{feature_name}"] = (frames, decoder)
     message_indices = {
         feature_key: latest_message_indices(frames.timestamps, time_grid)

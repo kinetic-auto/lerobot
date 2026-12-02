@@ -108,7 +108,7 @@ jobs:
           else
             # PUSH SHORT-CIRCUIT: pretend these GPU checkboxes were selected.
             # Change only this array between commits.
-            selected=(1 2 8)
+            selected=(4)
           fi
 
           if [[ ${#selected[@]} -eq 0 ]]; then

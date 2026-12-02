@@ -1,8 +1,8 @@
 # Training setup. Does not launch an instance or start training.
 #
 # Checkout `ref` (branch name = that branch's HEAD, full SHA = that commit),
-# resolve one explicit GPU count against live Lambda capacity, then validate
-# the S3 dataset with lerobot-dataset-valid on this runner.
+# validate the S3 dataset with lerobot-dataset-valid, then resolve one explicit
+# GPU count against live Lambda capacity.
 #
 # Push ignores the dispatch inputs and uses the PUSH SHORT-CIRCUIT literals
 # below. Edit those three values between commits to probe a branch checkout
@@ -65,7 +65,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # PUSH SHORT-CIRCUIT ref. Dispatch uses inputs.ref instead.
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || '67739ae26d0acbbb51e376b7e447ea36f79e2358' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'test/lambda-setup-ref' }}
           fetch-depth: 1
           persist-credentials: false
 
@@ -87,6 +87,53 @@ jobs:
           set -euo pipefail
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Validate dataset
+        id: validate
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-west-1
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DATASET: ${{ inputs.dataset }}
+          # PUSH SHORT-CIRCUIT dataset.
+          PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v3.1.0/
+        run: |
+          set -euo pipefail
+          if [[ -z "${AWS_ACCESS_KEY_ID}" || -z "${AWS_SECRET_ACCESS_KEY}" ]]; then
+            echo "error: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            DATASET="${PUSH_DATASET}"
+          else
+            DATASET="${INPUT_DATASET}"
+          fi
+          if [[ ! "${DATASET}" =~ ^s3://[^/]+/.+ ]]; then
+            echo "error: dataset must be an s3:// URI, got '${DATASET}'" >&2
+            exit 1
+          fi
+          echo "validate dataset=${DATASET}"
+          command -v aws >/dev/null || { echo "error: aws is not installed on this runner" >&2; exit 1; }
+          command -v uv >/dev/null || { echo "error: uv is not installed on this runner" >&2; exit 1; }
+
+          dataset_name="$(basename "${DATASET%/}")"
+          dest="${RUNNER_TEMP}/dataset"
+          rm -rf "${dest}"
+          mkdir -p "${dest}"
+          aws s3 sync "${DATASET}" "${dest}"
+          if [[ ! -f "${dest}/meta/info.json" ]]; then
+            echo "error: sync finished without ${dest}/meta/info.json" >&2
+            exit 1
+          fi
+
+          uv sync --locked --extra dataset
+          uv run lerobot-dataset-valid --dataset-path "${dest}"
+
+          {
+            echo "dataset=${DATASET}"
+            echo "dataset_name=${dataset_name}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Resolve instance
         id: resolve
         env:
@@ -94,7 +141,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_GPUS: ${{ inputs.gpus }}
           # PUSH SHORT-CIRCUIT gpus.
-          PUSH_GPUS: "4"
+          PUSH_GPUS: "2"
         run: |
           set -euo pipefail
           if [[ -z "${LAMBDA_CLOUD_API_KEY}" ]]; then
@@ -125,51 +172,4 @@ jobs:
             echo "region=${region}"
             echo "gpus=${gpus}"
             echo "price_cents_per_hour=${price}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Validate dataset
-        id: validate
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: us-west-1
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_DATASET: ${{ inputs.dataset }}
-          # PUSH SHORT-CIRCUIT dataset.
-          PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v3.0.0/
-        run: |
-          set -euo pipefail
-          if [[ -z "${AWS_ACCESS_KEY_ID}" || -z "${AWS_SECRET_ACCESS_KEY}" ]]; then
-            echo "error: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set" >&2
-            exit 1
-          fi
-          if [[ "${EVENT_NAME}" == "push" ]]; then
-            DATASET="${PUSH_DATASET}"
-          else
-            DATASET="${INPUT_DATASET}"
-          fi
-          if [[ ! "${DATASET}" =~ ^s3://[^/]+/.+ ]]; then
-            echo "error: dataset must be an s3:// URI, got '${DATASET}'" >&2
-            exit 1
-          fi
-          echo "validate dataset=${DATASET}"
-          command -v aws >/dev/null || { echo "error: aws is not installed on this runner" >&2; exit 1; }
-          command -v uv >/dev/null || { echo "error: uv is not installed on this runner" >&2; exit 1; }
-
-          dataset_name="$(basename "${DATASET%/}")"
-          dest="${RUNNER_TEMP}/dataset"
-          rm -rf "${dest}"
-          mkdir -p "${dest}"
-          aws s3 sync "${DATASET}" "${dest}"
-          if [[ ! -f "${dest}/meta/info.json" ]]; then
-            echo "error: sync finished without ${dest}/meta/info.json" >&2
-            exit 1
-          fi
-
-          uv sync --locked
-          uv run lerobot-dataset-valid --dataset-path "${dest}"
-
-          {
-            echo "dataset=${DATASET}"
-            echo "dataset_name=${dataset_name}"
           } >> "$GITHUB_OUTPUT"

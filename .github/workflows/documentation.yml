@@ -65,8 +65,8 @@ jobs:
       commit_sha: ${{ github.sha }}
       package: lerobot
       # The shared workflow builds its venv with the runner's system Python, which is 3.10 on
-      # ubuntu-22.04. lerobot requires >=3.12, so without this the install fails during setup —
-      # before `pre_command` below ever runs. Added upstream in huggingface/doc-builder#808.
+      # ubuntu-22.04. Pin 3.12 here so doc-builder matches CI; the package itself allows >=3.10.
+      # Added upstream in huggingface/doc-builder#808.
       python_version: "3.12"
       # doc-builder ships a mock-deps registry entry for lerobot, so the reusable workflow takes its
       # "light install" path: `pip install ./lerobot --no-deps` plus a handful of real dependencies.

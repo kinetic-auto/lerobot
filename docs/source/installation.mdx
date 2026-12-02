@@ -1,6 +1,8 @@
 # Installation
 
-This guide uses `conda` (via miniforge) to manage environments (recommended). If you prefer another environment manager (e.g. `uv`, `venv`), ensure you have Python >=3.12 and support PyTorch >= 2.10, then skip ahead to [Environment Setup](#step-2-environment-setup).
+This guide uses `conda` (via miniforge) to manage environments (recommended). If you prefer another environment manager (e.g. `uv`, `venv`), ensure you have Python >=3.10 and support PyTorch >= 2.10, then skip ahead to [Environment Setup](#step-2-environment-setup).
+
+This Kinetic fork supports **Python 3.10+** (same floor as Jetson / Humble manager images). Python 3.12 also works; CI uses 3.12.
 
 ## Step 1 (`conda` only): Install [`miniforge`](https://conda-forge.org/download/)
 
@@ -11,19 +13,19 @@ bash Miniforge3-$(uname)-$(uname -m).sh
 
 ## Step 2: Environment Setup
 
-Create a virtual environment with Python 3.12:
+Create a virtual environment with Python 3.10 (or newer):
 
 <!-- prettier-ignore-start -->
 <hfoptions id="create_venv">
 <hfoption id="conda">
 ```bash
-conda create -y -n lerobot python=3.12
+conda create -y -n lerobot python=3.10
 ```
 </hfoption>
 <hfoption id="uv (PyTorch >= 2.10 only)">
 ```bash
-uv python install 3.12
-uv venv --python 3.12
+uv python install 3.10
+uv venv --python 3.10
 ```
 </hfoption>
 </hfoptions>

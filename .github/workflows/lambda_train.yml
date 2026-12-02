@@ -65,7 +65,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # PUSH SHORT-CIRCUIT ref. Dispatch uses inputs.ref instead.
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'test/lambda-setup-ref' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || '67739ae26d0acbbb51e376b7e447ea36f79e2358' }}
           fetch-depth: 1
           persist-credentials: false
 
@@ -94,7 +94,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_GPUS: ${{ inputs.gpus }}
           # PUSH SHORT-CIRCUIT gpus.
-          PUSH_GPUS: "2"
+          PUSH_GPUS: "4"
         run: |
           set -euo pipefail
           if [[ -z "${LAMBDA_CLOUD_API_KEY}" ]]; then
@@ -136,7 +136,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_DATASET: ${{ inputs.dataset }}
           # PUSH SHORT-CIRCUIT dataset.
-          PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v3.1.0/
+          PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v3.0.0/
         run: |
           set -euo pipefail
           if [[ -z "${AWS_ACCESS_KEY_ID}" || -z "${AWS_SECRET_ACCESS_KEY}" ]]; then

@@ -43,9 +43,10 @@ on:
         type: boolean
         default: false
 
+# Do not cancel: push short-circuit combo commits need each run to finish.
 concurrency:
   group: lambda-api-probe-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -108,7 +109,7 @@ jobs:
           else
             # PUSH SHORT-CIRCUIT: pretend these GPU checkboxes were selected.
             # Change only this array between commits.
-            selected=(4)
+            selected=(1 2)
           fi
 
           if [[ ${#selected[@]} -eq 0 ]]; then

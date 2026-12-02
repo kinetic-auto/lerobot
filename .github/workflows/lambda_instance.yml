@@ -7,7 +7,7 @@
 # the ready check. The API status is not waited on.
 #
 # Inputs:
-#   gpus           GPU count (1/2/4/8). With instance_type=auto, selects gpu_Nx_*.
+#   gpus           GPU count (1/2/4). With instance_type=auto, selects gpu_Nx_*.
 #   instance_type  gpu_Nx_* type, or auto for the cheapest matching pair, then
 #                  the region closest to AWS us-west-1.
 #   region         Region, or empty for the closest region to AWS us-west-1.
@@ -46,7 +46,6 @@ on:
           - "1"
           - "2"
           - "4"
-          - "8"
       instance_type:
         description: gpu_Nx_* type, or auto for the cheapest pair, then closest to AWS us-west-1
         type: string

@@ -95,6 +95,8 @@ gpus_from_instance_type() {
 require_gpu_count() {
     [[ "${GPU_COUNT}" =~ ^[1-9][0-9]*$ ]] || \
         die "--gpus must be a positive integer; got '${GPU_COUNT}'"
+    # 8-GPU boxes are out of scope for Kinetic training launches.
+    [[ "${GPU_COUNT}" != "8" ]] || die "--gpus 8 is not supported; use 1, 2, or 4"
 }
 
 require_matching_gpu_type() {

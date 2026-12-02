@@ -38,10 +38,6 @@ on:
         description: "4 GPUs (gpu_4x_*)"
         type: boolean
         default: false
-      gpus_8:
-        description: "8 GPUs (gpu_8x_*)"
-        type: boolean
-        default: false
 
 # Do not cancel: push short-circuit combo commits need each run to finish.
 concurrency:
@@ -95,7 +91,6 @@ jobs:
           GPUS_1: ${{ inputs.gpus_1 }}
           GPUS_2: ${{ inputs.gpus_2 }}
           GPUS_4: ${{ inputs.gpus_4 }}
-          GPUS_8: ${{ inputs.gpus_8 }}
         run: |
           set -euo pipefail
           chmod +x ./.github/scripts/lambda_cloud.sh
@@ -105,11 +100,10 @@ jobs:
             [[ "${GPUS_1}" == "true" ]] && selected+=(1)
             [[ "${GPUS_2}" == "true" ]] && selected+=(2)
             [[ "${GPUS_4}" == "true" ]] && selected+=(4)
-            [[ "${GPUS_8}" == "true" ]] && selected+=(8)
           else
             # PUSH SHORT-CIRCUIT: pretend these GPU checkboxes were selected.
-            # Change only this array between commits.
-            selected=(4)
+            # Change only this array between commits. Allowed values: 1, 2, 4.
+            selected=(1)
           fi
 
           if [[ ${#selected[@]} -eq 0 ]]; then

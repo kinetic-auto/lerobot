@@ -87,5 +87,5 @@ jobs:
           REGION: ${{ inputs.region }}
         run: |
           set -euo pipefail
-          chmod +x ./scripts/lambda_instance_stub.sh ./scripts/lambda_cloud.sh
-          ./scripts/lambda_instance_stub.sh
+          chmod +x ./.github/scripts/lambda_instance_stub.sh ./.github/scripts/lambda_cloud.sh
+          ./.github/scripts/lambda_instance_stub.sh

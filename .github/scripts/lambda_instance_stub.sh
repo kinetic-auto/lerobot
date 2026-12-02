@@ -8,7 +8,7 @@
 # credentials file and not baked into the image.
 #
 #   LAMBDA_CLOUD_API_KEY=... AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
-#     ./scripts/lambda_instance_stub.sh
+#     ./.github/scripts/lambda_instance_stub.sh
 #
 # Environment:
 #   LAMBDA_CLOUD_API_KEY     required on the runner
@@ -125,7 +125,7 @@ run_on_instance() {
 
 launch_and_prepare() {
     local repo resolve_out launch_out instance_type region instance_id ip key
-    repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
     [[ -n "${LAMBDA_CLOUD_API_KEY:-}" ]] || die "LAMBDA_CLOUD_API_KEY is not set"
     [[ -n "${AWS_ACCESS_KEY_ID:-}" ]] || die "AWS_ACCESS_KEY_ID is not set"
     [[ -n "${AWS_SECRET_ACCESS_KEY:-}" ]] || die "AWS_SECRET_ACCESS_KEY is not set"
@@ -147,7 +147,7 @@ launch_and_prepare() {
     trap 'rm -f "${resolve_out}" "${launch_out}"' RETURN
 
     log "resolving ${GPU_COUNT}-GPU instance"
-    "${repo}/scripts/lambda_cloud.sh" resolve \
+    "${repo}/.github/scripts/lambda_cloud.sh" resolve \
         --gpus "${GPU_COUNT}" \
         --instance-type "${INSTANCE_TYPE}" \
         --region "${REGION}" | tee "${resolve_out}"
@@ -158,7 +158,7 @@ launch_and_prepare() {
     [[ -n "${gpus}" ]] || gpus="${GPU_COUNT}"
 
     log "launching ${gpus}-GPU ${instance_type} in ${region}"
-    "${repo}/scripts/lambda_cloud.sh" launch \
+    "${repo}/.github/scripts/lambda_cloud.sh" launch \
         --gpus "${gpus}" \
         --instance-type "${instance_type}" \
         --region "${region}" \

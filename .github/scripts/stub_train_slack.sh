@@ -3,7 +3,7 @@
 # No GPU and no dataset. The container posts one parent message and edits one thread reply.
 #
 # Fill in SLACK_BOT_TOKEN and SLACK_CHANNEL below, then:
-#   ./scripts/stub_train_slack.sh
+#   ./.github/scripts/stub_train_slack.sh
 #
 # Options:
 #   --skip-build    Reuse lerobot-train:${IMAGE_TAG} instead of building
@@ -62,7 +62,7 @@ done
 [[ "${SLACK_CHANNEL}" != "C0123456789" ]] || die "set SLACK_CHANNEL in this script"
 command -v docker >/dev/null || die "docker is not installed"
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 if [[ "${SKIP_BUILD}" != true ]]; then

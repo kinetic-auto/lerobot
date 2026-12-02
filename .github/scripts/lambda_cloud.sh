@@ -2,14 +2,14 @@
 # Talk to the Lambda Cloud API for one on-demand GPU instance.
 # Does not SSH, sync a dataset, or start training.
 #
-#   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh list-types
-#   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh resolve
+#   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh list-types
+#   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh resolve
 #   # --instance-type defaults to auto: cheapest gpu_Nx_* pair for --gpus N,
 #   # then closest to AWS us-west-1. --gpus defaults to 1.
-#   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh launch \
+#   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh launch \
 #     --ssh-key-name <name>
-#   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh status --instance-id <id>
-#   LAMBDA_CLOUD_API_KEY=... ./scripts/lambda_cloud.sh terminate --instance-id <id>
+#   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh status --instance-id <id>
+#   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh terminate --instance-id <id>
 #
 # Operations: list-types, list-instances, list-ssh-keys, resolve, launch, status, terminate
 #

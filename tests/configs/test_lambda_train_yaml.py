@@ -25,7 +25,6 @@ import pytest
 import yaml
 
 from lerobot.configs.lambda_train import (
-    _apply_dataset_override,
     load_lambda_train_spec,
     models_s3_uri,
     on_lambda_instance,
@@ -36,7 +35,7 @@ from lerobot.configs.types import NormalizationMode
 
 _STAMP = "261202-140653"
 
-_EXAMPLE = Path(__file__).resolve().parents[2] / ".github" / "train" / "act-chunk100.yaml"
+_EXAMPLE = Path(__file__).resolve().parents[2] / ".github" / "train" / "example.yaml"
 
 
 def _load_document() -> dict:
@@ -57,13 +56,12 @@ def test_ddp_worker_does_not_repeat_the_instance_setup(monkeypatch):
     assert not on_lambda_instance()
 
 
-def test_dispatch_dataset_replaces_the_yaml_object(monkeypatch):
-    spec = load_lambda_train_spec(_EXAMPLE)
+def test_dataset_input_sets_the_local_root(monkeypatch):
     monkeypatch.setenv(
         "LAMBDA_DATASET_S3",
         "s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.3.0",
     )
-    _apply_dataset_override(spec)
+    spec = load_lambda_train_spec(_EXAMPLE)
     assert spec.dataset_s3.endswith("/teleop/v3.3.0/")
     assert spec.cfg.dataset.root == "/data/datasets/v3.3.0"
     assert models_s3_uri(spec, _STAMP, "act-chunk100").endswith(
@@ -71,11 +69,18 @@ def test_dispatch_dataset_replaces_the_yaml_object(monkeypatch):
     )
 
 
-def test_example_yaml_maps_setup_script_args(tmp_path: Path):
+def test_loader_requires_the_dataset_input(monkeypatch):
+    monkeypatch.delenv("LAMBDA_DATASET_S3", raising=False)
+    with pytest.raises(ValueError, match="LAMBDA_DATASET_S3 is required"):
+        load_lambda_train_spec(_EXAMPLE)
+
+
+def test_example_yaml_maps_setup_script_args(monkeypatch):
+    monkeypatch.setenv("LAMBDA_DATASET_S3", "s3://bucket/datasets/v3.2.0")
     spec = load_lambda_train_spec(_EXAMPLE)
     cfg = spec.cfg
 
-    assert spec.dataset_s3 == ""
+    assert spec.dataset_s3 == "s3://bucket/datasets/v3.2.0/"
     assert not hasattr(cfg, "dataset_s3")
 
     assert cfg.policy is not None
@@ -104,7 +109,8 @@ def test_example_yaml_maps_setup_script_args(tmp_path: Path):
     assert cfg.monitor.enable is True
 
 
-def test_validate_keeps_explicit_output_dir(tmp_path: Path):
+def test_validate_keeps_explicit_output_dir(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("LAMBDA_DATASET_S3", "s3://bucket/datasets/v3.2.0")
     spec = load_lambda_train_spec(_EXAMPLE)
     output_dir = tmp_path / "run"
     spec.cfg.output_dir = output_dir
@@ -125,9 +131,8 @@ def test_yaml_rejects_a_dataset_object(tmp_path: Path):
 
 
 def test_other_s3_uris_publish_under_the_bucket_models_prefix(monkeypatch):
-    spec = load_lambda_train_spec(_EXAMPLE)
     monkeypatch.setenv("LAMBDA_DATASET_S3", "s3://other-bucket/incoming/set-a")
-    _apply_dataset_override(spec)
+    spec = load_lambda_train_spec(_EXAMPLE)
     assert spec.cfg.dataset.root == "/data/datasets/set-a"
     assert models_s3_uri(spec, _STAMP, "act-chunk100") == (
         f"s3://other-bucket/models/act/{_STAMP}_act-chunk100/"
@@ -150,7 +155,7 @@ def test_run_stamp_rejects_naive_datetime():
 
 def test_run_name_is_the_yaml_filename():
     assert run_name("/any/dir/act-chunk100-aug.yaml") == "act-chunk100-aug"
-    assert run_name(_EXAMPLE) == "act-chunk100"
+    assert run_name(_EXAMPLE) == "example"
     assert run_name("notes/No Depth!.yaml") == "no-depth"
     assert run_name("attn0.1.yml") == "attn0.1"
 
@@ -166,6 +171,7 @@ def test_run_name_rejects_an_empty_slug():
         (lambda doc: doc.__setitem__("host", {"gpus": 1}), "Unknown train spec"),
         (lambda doc: doc["model"].__setitem__("extra", True), "Unknown model"),
         (lambda doc: doc.pop("dataset"), "missing required section 'dataset'"),
+        (lambda doc: doc["dataset"].__setitem__("root", "/data/datasets/v3.2.0"), "Unknown dataset"),
         (lambda doc: doc["training"].__setitem__("job_name", "act"), "Unknown training"),
     ],
 )

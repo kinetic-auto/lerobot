@@ -9,9 +9,8 @@
 # The published run is <YYMMDD-HHMMSS>_<yaml filename>, without the
 # directory or extension.
 #
-# Push ignores the dispatch inputs and uses the PUSH SHORT-CIRCUIT literals.
-# The launch step is commented out, so a push only checks ref, instance,
-# yaml, and dataset. Edit the literals to probe a detached SHA or another set.
+# Push ignores the dispatch inputs and uses the PUSH SHORT-CIRCUIT literals,
+# then launches the box. Edit the literals to probe a detached SHA or another set.
 #
 # Requires repository secrets:
 #   gh secret set LAMBDA_CLOUD_API_KEY --repo kinetic-auto/lerobot
@@ -145,7 +144,7 @@ jobs:
           INPUT_CONFIG: ${{ inputs.config }}
           # PUSH SHORT-CIRCUIT dataset and yaml filename.
           PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v3.2.0/
-          PUSH_CONFIG: act-chunk100.yaml
+          PUSH_CONFIG: example.yaml
         run: |
           set -euo pipefail
           if [[ "${EVENT_NAME}" == "push" ]]; then
@@ -183,20 +182,18 @@ jobs:
             echo "dataset=${DATASET}"
           } >> "$GITHUB_OUTPUT"
 
-      # Training stays commented out while the push short-circuit proves
-      # ref, instance, yaml, and dataset. Restore this step to launch a box.
-      # - name: Launch, train, publish, terminate
-      #   env:
-      #     LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
-      #     AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      #     AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      #     AWS_DEFAULT_REGION: us-west-1
-      #     CONFIG_NAME: ${{ steps.inputs.outputs.config_name }}
-      #     CONFIG_PATH: ${{ steps.inputs.outputs.config_path }}
-      #     DATASET_S3: ${{ steps.inputs.outputs.dataset }}
-      #     GPUS: ${{ steps.instance.outputs.gpus }}
-      #     GIT_REF: ${{ steps.ref.outputs.branch }}
-      #     RESOLVED_REF: ${{ steps.ref.outputs.branch }}
-      #     INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}
-      #     REGION: ${{ steps.instance.outputs.region }}
-      #   run: ./.github/scripts/lambda_train.sh
+      - name: Launch, train, publish, terminate
+        env:
+          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-west-1
+          CONFIG_NAME: ${{ steps.inputs.outputs.config_name }}
+          CONFIG_PATH: ${{ steps.inputs.outputs.config_path }}
+          DATASET_S3: ${{ steps.inputs.outputs.dataset }}
+          GPUS: ${{ steps.instance.outputs.gpus }}
+          GIT_REF: ${{ steps.ref.outputs.branch }}
+          RESOLVED_REF: ${{ steps.ref.outputs.branch }}
+          INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}
+          REGION: ${{ steps.instance.outputs.region }}
+        run: ./.github/scripts/lambda_train.sh

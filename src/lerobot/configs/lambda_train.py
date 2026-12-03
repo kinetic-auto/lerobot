@@ -16,8 +16,8 @@
 """Load a grouped Lambda train YAML into TrainPipelineConfig.
 
 The document has three sections: ``model``, ``dataset``, and ``training``.
-The dataset object comes from the dispatch input, not the yaml. It is stored
-on :class:`LambdaTrainSpec` and is not copied onto the train config.
+The dataset object is ``LAMBDA_DATASET_S3``, the workflow dataset input. The
+yaml does not name it. The local directory is ``/data/datasets/<leaf>``.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ from lerobot.transforms import ImageTransformsConfig
 
 _TOP_LEVEL = frozenset({"model", "dataset", "training"})
 _MODEL_FIELDS = frozenset({"backbone", "policy"})
-_DATASET_FIELDS = frozenset({"root", "image_transforms", "split_ratio", "exclude_features"})
+_DATASET_FIELDS = frozenset({"image_transforms", "split_ratio", "exclude_features"})
 _S3_URI = re.compile(r"^s3://(?P<bucket>[A-Za-z0-9][A-Za-z0-9.\-]{1,61}[A-Za-z0-9])/(?P<key>\S*\S)$")
 _LEGACY_DATASET_S3 = re.compile(
     r"^s3://kinetic-robotics-learning/datasets/lerobotv3/"
@@ -74,17 +74,19 @@ class LambdaTrainSpec:
 
 
 def load_lambda_train_spec(path: str | Path) -> LambdaTrainSpec:
-    """Parse a grouped YAML file into a train config and dataset object URI.
+    """Parse a grouped YAML file and attach the workflow dataset input.
 
     Args:
         path: Path to a YAML document with ``model``, ``dataset``, and ``training``.
 
     Returns:
-        The train config. ``dataset_s3`` is empty until a dispatch URI is applied.
+        The train config. ``dataset_s3`` is ``LAMBDA_DATASET_S3``, and
+        ``cfg.dataset.root`` is ``/data/datasets/<leaf>`` of that URI.
 
     Raises:
         ValueError: The document is not a mapping, a section is missing or unknown,
-            or a field is not in that section's allow-list.
+            a field is not in that section's allow-list, or ``LAMBDA_DATASET_S3``
+            is missing or not an s3 URI.
     """
     config_path = Path(path)
     with config_path.open() as handle:
@@ -106,11 +108,10 @@ def load_lambda_train_spec(path: str | Path) -> LambdaTrainSpec:
         raise ValueError("model is missing required field 'backbone'.")
     if "policy" not in model:
         raise ValueError("model is missing required field 'policy'.")
-    if "root" not in dataset:
-        raise ValueError("dataset is missing required field 'root'.")
 
+    dataset_s3 = _dataset_s3_from_input()
     cfg = TrainPipelineConfig(
-        dataset=_parse_dataset(dataset),
+        dataset=_parse_dataset(dataset, _local_dataset_root(dataset_s3)),
         policy=_parse_policy(_require_mapping(model["policy"], "model.policy")),
         backbone=str(model["backbone"]),
         accelerator=_parse_accelerator(training.get("accelerator")),
@@ -118,7 +119,7 @@ def load_lambda_train_spec(path: str | Path) -> LambdaTrainSpec:
         monitor=_parse_monitor(training.get("monitor")),
         **_training_scalars(training),
     )
-    return LambdaTrainSpec(cfg=cfg, dataset_s3="")
+    return LambdaTrainSpec(cfg=cfg, dataset_s3=dataset_s3)
 
 
 def run_stamp(now: datetime) -> str:
@@ -145,7 +146,7 @@ def run_name(config_path: str | Path) -> str:
     The directory is ignored and the ``.yaml`` or ``.yml`` extension is removed.
 
     Args:
-        config_path: Train yaml path, or a bare filename such as ``act-chunk100.yaml``.
+        config_path: Train yaml path, or a bare filename such as ``example.yaml``.
 
     Returns:
         A sanitized slug of at most 80 characters.
@@ -201,7 +202,6 @@ def main() -> None:
 
 def _train_only(config_path: str) -> None:
     spec = load_lambda_train_spec(config_path)
-    _apply_dataset_override(spec)
     named = os.environ.get("LAMBDA_CONFIG_NAME", "").strip()
     try:
         spec.cfg.job_name = run_name(named or config_path)
@@ -212,20 +212,23 @@ def _train_only(config_path: str) -> None:
     train(spec.cfg)
 
 
-def _apply_dataset_override(spec: LambdaTrainSpec) -> None:
-    """Set the dataset object from ``LAMBDA_DATASET_S3`` and the local mount from its leaf."""
+def _dataset_s3_from_input() -> str:
+    """Read the workflow dataset input. The yaml does not carry this URI."""
     raw = os.environ.get("LAMBDA_DATASET_S3", "").strip()
     if not raw:
-        return
-    spec.dataset_s3 = _parse_dataset_s3(raw)
-    leaf = spec.dataset_s3.rstrip("/").rsplit("/", 1)[-1]
-    spec.cfg.dataset.root = f"/data/datasets/{leaf}"
+        raise ValueError("LAMBDA_DATASET_S3 is required.")
+    return _parse_dataset_s3(raw)
+
+
+def _local_dataset_root(dataset_s3: str) -> str:
+    """Local mount for a dataset URI: ``/data/datasets/<last path segment>``."""
+    leaf = dataset_s3.rstrip("/").rsplit("/", 1)[-1]
+    return f"/data/datasets/{leaf}"
 
 
 def _run_on_instance(config_path: str) -> None:
     """Sync, validate, train, and publish. Slack starts here, not on the runner."""
     spec = load_lambda_train_spec(config_path)
-    _apply_dataset_override(spec)
     config_name = os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or Path(config_path).name
     try:
         name = run_name(config_name)
@@ -434,7 +437,7 @@ def _parse_normalization(raw: Any) -> dict[str, NormalizationMode]:
     return parsed
 
 
-def _parse_dataset(raw: dict[str, Any]) -> DatasetConfig:
+def _parse_dataset(raw: dict[str, Any], root: str) -> DatasetConfig:
     transforms = raw.get("image_transforms")
     image_transforms = ImageTransformsConfig()
     if transforms is not None:
@@ -450,7 +453,7 @@ def _parse_dataset(raw: dict[str, Any]) -> DatasetConfig:
             raise ValueError(f"dataset.split_ratio must be a list of weights, got {split_ratio!r}.")
         split_ratio = [float(weight) for weight in split_ratio]
     return DatasetConfig(
-        root=str(raw["root"]),
+        root=root,
         image_transforms=image_transforms,
         split_ratio=split_ratio,
         exclude_features=_parse_exclude_features(raw.get("exclude_features")),

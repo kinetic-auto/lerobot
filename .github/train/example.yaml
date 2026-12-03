@@ -12,7 +12,6 @@ model:
       STATE: MEAN_STD
       VISUAL: IDENTITY
 dataset:
-  root: /data/datasets/v3.2.0
   image_transforms:
     enable: true
     max_num_transforms: 3

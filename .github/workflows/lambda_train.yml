@@ -15,8 +15,6 @@
 #   gh secret set SLACK_BOT_TOKEN --repo kinetic-auto/lerobot
 # The Slack channel is C0CLNAGR3H8. It is not a secret.
 # SLACK_BOT_TOKEN and SLACK_CHANNEL are job environment for every train step.
-# notify-slack-on-failure posts when the train job fails before or instead of
-# the setup reply, including a missing token or a checkout error.
 
 name: Lambda train
 
@@ -94,56 +92,3 @@ jobs:
           echo "config=${CONFIG_NAME} gpus=${GPUS}"
           chmod +x ./.github/scripts/lambda_train_launch.sh ./.github/scripts/lambda_cloud.sh
           ./.github/scripts/lambda_train_launch.sh
-
-  notify-slack-on-failure:
-    needs: train
-    if: always() && needs.train.result != 'success'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Notify Slack
-        env:
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-          SLACK_CHANNEL: C0CLNAGR3H8
-        run: |
-          set -euo pipefail
-          if [[ -z "${SLACK_BOT_TOKEN}" || -z "${SLACK_CHANNEL}" ]]; then
-            echo "Slack credentials are missing; the workflow failure was not posted." >&2
-            exit 0
-          fi
-          python3 - << 'PY'
-          import json
-          import os
-          import urllib.request
-
-          run_url = (
-              f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
-              f"/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-          )
-          text = "\n".join(
-              [
-                  ":x: Lambda train workflow failed",
-                  f"Workflow: {os.environ['GITHUB_WORKFLOW']}",
-                  f"Ref: {os.environ['GITHUB_REF']}",
-                  f"Commit: {os.environ['GITHUB_SHA']}",
-                  f"Run: {run_url}",
-              ]
-          )
-          body = json.dumps(
-              {"channel": os.environ["SLACK_CHANNEL"], "text": text}
-          ).encode()
-          request = urllib.request.Request(
-              "https://slack.com/api/chat.postMessage",
-              data=body,
-              headers={
-                  "Authorization": f"Bearer {os.environ['SLACK_BOT_TOKEN']}",
-                  "Content-Type": "application/json; charset=utf-8",
-              },
-              method="POST",
-          )
-          with urllib.request.urlopen(request, timeout=15) as response:
-              data = json.loads(response.read().decode())
-          if not data.get("ok"):
-              print(f"slack_error={data.get('error', 'unknown')}")
-              raise SystemExit(0)
-          print("slack_failure_notified=1")
-          PY

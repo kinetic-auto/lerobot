@@ -1,9 +1,10 @@
 # Train on one Lambda GPU box and publish the run.
 #
-# Supertower checks out the dispatch ref, parses a yaml filename under
+# Supertower checks out the requested ref, parses a yaml filename under
 # .github/train/, and resolves the GPU count. The instance syncs that yaml's
 # dataset, validates it, trains, publishes to the matching models prefix, and
-# is terminated. Dispatch chooses the filename and 1, 2, or 4 GPUs.
+# is terminated. A push of this branch short-circuits to act-chunk100.yaml
+# and 1 GPU. Dispatch can choose another filename and 1, 2, or 4 GPUs.
 # The published run is <YYMMDD-HHMMSS>_<yaml filename>, without the
 # directory or extension. Supertower posts the Slack
 # parent, with the dataset, git ref, and GPU count, before it launches a box.
@@ -21,6 +22,9 @@
 name: Lambda train
 
 on:
+  push:
+    branches:
+      - test/lambda-train-1gpu
   workflow_dispatch:
     inputs:
       ref:
@@ -86,7 +90,7 @@ raise SystemExit(0 if ok else 1)' <<<"${response}"
       - name: Checkout ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'feat/tensorboard-training' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           fetch-depth: 1
           persist-credentials: false
 
@@ -115,7 +119,7 @@ raise SystemExit(0 if ok else 1)' <<<"${response}"
           EVENT_NAME: ${{ github.event_name }}
           INPUT_CONFIG: ${{ inputs.config }}
           INPUT_GPUS: ${{ inputs.gpus }}
-          GIT_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'feat/tensorboard-training' }}
+          GIT_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref_name }}
           # PUSH SHORT-CIRCUIT. Dispatch uses the inputs above.
           PUSH_CONFIG: act-chunk100.yaml
           PUSH_GPUS: "1"

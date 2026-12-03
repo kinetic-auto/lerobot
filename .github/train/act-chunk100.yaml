@@ -18,12 +18,16 @@ dataset:
     enable: true
     max_num_transforms: 3
   split_ratio: [0.9, 0.0, 0.1]
+  # ACT's ResNet expects 3-channel images. This depth camera is 1 channel.
+  exclude_features:
+    - observation.images.realsense_depth
 training:
   # The published run is <YYMMDD-HHMMSS>_<this filename>.
+  # Two steps are enough to exercise checkpoint publish on this test branch.
   batch_size: 8
-  steps: 100000
-  save_freq: 10000
-  log_freq: 200
+  steps: 2
+  save_freq: 2
+  log_freq: 1
   accelerator:
     mixed_precision: bf16
   wandb:

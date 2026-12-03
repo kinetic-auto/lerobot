@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Shared job name: lerobot-<yaml slug>-<github run id>.
+# Shared job name: lerobot_<yaml slug>_<github run id>.
 # Lambda instance names are at most 64 characters, so the slug is shortened
-# to fit. Dots and underscores become hyphens so tmux and Lambda accept it.
+# to fit. Characters outside [a-z0-9] in the filename become hyphens.
 
 lerobot_session_name() {
     local raw name run_id prefix suffix max_slug
@@ -15,11 +15,11 @@ lerobot_session_name() {
     name="$(printf '%s' "${name}" | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
     [[ -n "${name}" ]] || name="train"
     run_id="${GITHUB_RUN_ID:-local}"
-    prefix="lerobot-"
-    suffix="-${run_id}"
+    prefix="lerobot_"
+    suffix="_${run_id}"
     max_slug=$((64 - ${#prefix} - ${#suffix}))
     if (( max_slug < 1 )); then
-        printf 'lerobot-%s' "${run_id}" | cut -c1-64
+        printf 'lerobot_%s' "${run_id}" | cut -c1-64
         return 0
     fi
     if (( ${#name} > max_slug )); then

@@ -31,6 +31,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -68,8 +69,11 @@ SECTION_ICONS = {
 # Same separator as console visit alerts (``title  |  system  |  location``).
 _TITLE_SEP = "  |  "
 _LossSeries = list[tuple[int, float]]
-# (key, value) or (key, value, url). An s3:// value is linked when url is omitted.
-MonitorRow = tuple[str, str] | tuple[str, str, str]
+# (key, value), (key, value, value_url), or
+# (key, value, value_url, key_url). An s3:// value is linked when value_url is omitted.
+MonitorRow = tuple[str, str] | tuple[str, str, str] | tuple[str, str, str, str]
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+_GITHUB_REPO = "https://github.com/kinetic-auto/lerobot"
 
 
 def resolved_git_ref() -> str | None:
@@ -100,14 +104,6 @@ def resolved_git_ref() -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return sha or None
-
-
-def setup_resolved_ref() -> str:
-    """Resolved checkout for the setup reply. ``LAMBDA_RESOLVED_REF`` wins."""
-    override = os.environ.get("LAMBDA_RESOLVED_REF", "").strip()
-    if override:
-        return override
-    return resolved_git_ref() or ""
 
 
 def host_name() -> str:
@@ -147,10 +143,10 @@ def _s3_console_url(s3_uri: str) -> str:
     return f"https://s3.console.aws.amazon.com/s3/buckets/{bucket}?region={_AWS_REGION}&prefix={prefix}"
 
 
-def _row_parts(row: MonitorRow) -> tuple[str, str, str | None]:
-    if len(row) == 3:
-        return row[0], row[1], row[2] or None
-    return row[0], row[1], None
+def _row_parts(row: MonitorRow) -> tuple[str, str, str | None, str | None]:
+    key_url = row[3] if len(row) == 4 else None
+    value_url = row[2] if len(row) >= 3 else None
+    return row[0], row[1], value_url or None, key_url or None
 
 
 def _raw_table_cell(text: str) -> dict[str, Any]:
@@ -185,13 +181,14 @@ def _value_table_cell(value: str, url: str | None) -> dict[str, Any]:
 
 
 def _kv_table_block(rows: list[MonitorRow]) -> dict[str, Any] | None:
-    """Two-column Slack table. Keys stay plain text."""
+    """Two-column Slack table. A key is a link when the row carries a key URL."""
     if not rows:
         return None
     table_rows: list[list[dict[str, Any]]] = []
     for row in rows:
-        key, value, url = _row_parts(row)
-        table_rows.append([_raw_table_cell(key), _value_table_cell(value, url)])
+        key, value, url, key_url = _row_parts(row)
+        key_cell = _link_table_cell(key_url, key) if key_url else _raw_table_cell(key)
+        table_rows.append([key_cell, _value_table_cell(value, url)])
     return {
         "type": "table",
         "column_settings": [{"is_wrapped": True}, {"is_wrapped": True}],
@@ -206,7 +203,6 @@ def _heading_block(text: str) -> dict[str, Any]:
 def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
     """Model, data, training, and host fields. Keys match ``SECTION_ICONS``."""
     trainable = cfg.trainable_config
-    dataset = str(cfg.dataset.root) if cfg.dataset.root else str(cfg.dataset.repo_id)
     model: dict[str, str] = {
         "policy": str(getattr(trainable, "type", type(trainable).__name__)),
     }
@@ -221,7 +217,7 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
     if mapping:
         model["normalization"] = ", ".join(f"{key}:{value}" for key, value in mapping.items())
 
-    data: dict[str, str] = {"dataset": dataset}
+    data: dict[str, str] = {}
     transforms = cfg.dataset.image_transforms
     if transforms.enable:
         data["image_transforms"] = f"true, max {transforms.max_num_transforms}"
@@ -243,17 +239,27 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
         "log_freq": str(cfg.log_freq),
         "save_freq": str(cfg.save_freq),
         "mixed_precision": str(cfg.accelerator.mixed_precision),
-        "wandb": str(cfg.wandb.enable).lower(),
-        "output_dir": run_dir.as_posix(),
-        "tensorboard": f"{run_dir.as_posix()}/tensorboard",
         "s3": _s3_output_uri(run_dir),
     }
     return {"model": model, "data": data, "training": training, "host": _host_fields()}
 
 
 def _host_fields() -> dict[str, str]:
-    """Machine that is training. Empty discovered values are omitted."""
-    host: dict[str, str] = {"hostname": host_name()}
+    """Machine that is training. Empty discovered values are omitted.
+
+    A Lambda run reports the guest hostname and public IP passed into the
+    container. It does not use the container id from ``socket.gethostname``.
+    """
+    host: dict[str, str] = {}
+    if os.environ.get("LAMBDA_GPUS", "").strip():
+        hostname = os.environ.get("LAMBDA_HOSTNAME", "").strip()
+        ip = os.environ.get("LAMBDA_IP", "").strip()
+        if hostname:
+            host["hostname"] = hostname
+        if ip:
+            host["ip"] = ip
+    else:
+        host["hostname"] = host_name()
     for env_name, label in (
         ("LAMBDA_REGION", "region"),
         ("LAMBDA_GPU_MODEL", "gpu_model"),
@@ -273,28 +279,69 @@ def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
     return rows
 
 
+def _workflow_heading() -> tuple[str, str]:
+    """Plain title and the heading ``_heading_block`` bolds.
+
+    ``WORKFLOW`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is set.
+    The icon stays after the word.
+    """
+    plain = "WORKFLOW :robot_face:"
+    url = os.environ.get("LAMBDA_WORKFLOW_URL", "").strip()
+    if not url:
+        return plain, plain
+    return f"{plain} {url}", f"<{url}|WORKFLOW> :robot_face:"
+
+
+def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
+    """Parent-table row. A branch value also shows the commit it resolved to.
+
+    The key links to that commit. A full SHA input links to itself. With no
+    commit, a branch name links to the branch on GitHub.
+    """
+    ref = git_ref.strip()
+    sha = git_sha.strip().lower()
+    if _FULL_SHA.fullmatch(ref.lower()):
+        sha = sha or ref.lower()
+        value = sha
+    elif sha:
+        value = f"{ref}\n{sha}"
+    else:
+        value = ref
+    if _FULL_SHA.fullmatch(sha):
+        url = f"{_GITHUB_REPO}/commit/{sha}"
+    elif ref:
+        url = f"{_GITHUB_REPO}/tree/{quote(ref, safe='/')}"
+    else:
+        url = ""
+    return ("git ref", value, "", url)
+
+
 def build_inputs_message(
     *,
     dataset: str,
     git_ref: str,
     gpus: str,
     config: str,
-    run_name: str,
+    git_sha: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
     """Parent message: title plus the inputs that selected this run.
 
-    ``dataset`` is linked when it is an ``s3://`` URI.
+    ``dataset`` is linked when it is an ``s3://`` URI. The ``git ref`` key links
+    to the resolved commit. ``WORKFLOW`` links to the Actions job when
+    ``LAMBDA_WORKFLOW_URL`` is set.
     """
-    title = f":robot_face: Training {run_name}"
-    fields = [
+    plain, heading = _workflow_heading()
+    fields: list[MonitorRow] = [
         ("dataset", dataset),
-        ("git ref", git_ref),
+        git_ref_row(git_ref, git_sha),
         ("gpus", gpus),
         ("config", config),
-        ("run name", run_name),
     ]
-    lines = [title, *[f"{key}: {value}" for key, value in fields]]
-    blocks: list[dict[str, Any]] = [_heading_block(title)]
+    lines = [
+        plain,
+        *[f"{key}: {value}" for key, value, _url, _key_url in (_row_parts(row) for row in fields)],
+    ]
+    blocks: list[dict[str, Any]] = [_heading_block(heading)]
     table = _kv_table_block(fields)
     if table:
         blocks.append(table)
@@ -307,26 +354,19 @@ def build_status_message(status: str, detail: str) -> tuple[str, list[dict[str, 
     return line, [_heading_block(line)]
 
 
-def build_setup_status_message(
-    status: str,
-    detail: str,
-    *,
-    resolved_ref: str = "",
-) -> tuple[str, list[dict[str, Any]]]:
-    """First thread reply: ``:hammer_and_wrench: setup status  |  ref  |  detail``.
+def build_setup_status_message(status: str, detail: str) -> tuple[str, list[dict[str, Any]]]:
+    """First thread reply: green or red icon, then ``setup status  |  detail``.
 
-    ``resolved_ref`` is the branch name, or the full SHA when the checkout is
-    detached. ``status`` is ``running``, ``passed``, or ``failed``. ``detail``
-    is the current step, or the error text when setup fails. This reply is not
-    the training progress line and does not carry the loss plot.
+    ``failed`` is the error state and uses a red circle. Every other status is
+    no error and uses a green circle. ``detail`` is the current step, or the
+    error text when setup fails. This reply is not the training progress line
+    and does not carry the loss plot.
     """
     text = detail.strip()
     if len(text) > 1500:
         text = text[:1499] + "…"
-    parts = [f":hammer_and_wrench: setup {status}"]
-    ref = resolved_ref.strip()
-    if ref:
-        parts.append(ref)
+    icon = ":red_circle:" if status == "failed" else ":large_green_circle:"
+    parts = [f"{icon} setup {status}"]
     if text:
         parts.append(text)
     line = _TITLE_SEP.join(parts)
@@ -339,7 +379,7 @@ def build_kv_message(icon_key: str, fields: dict[str, str]) -> tuple[str, list[d
     An ``s3://`` value becomes the single console link. The monitor reply is
     ``build_monitor_message`` instead of this table.
     """
-    heading = f"{SECTION_ICONS[icon_key]} {icon_key.capitalize()}"
+    heading = f"{icon_key.upper()} {SECTION_ICONS[icon_key]}"
     lines = [heading, *[f"{key}: {value}" for key, value in fields.items()]]
     blocks: list[dict[str, Any]] = [_heading_block(heading)]
     table = _kv_table_block(list(fields.items()))
@@ -352,21 +392,21 @@ def build_parent_message(cfg: TrainPipelineConfig) -> tuple[str, list[dict[str, 
     """Inputs table for a train process that posts its own parent.
 
     A Lambda run posts this on the instance before training starts. The
-    dataset is the local root or repo id. The git ref is the user's input
-    (``LAMBDA_GIT_REF``), not the resolved checkout. GPU count and config name
-    come from ``LAMBDA_GPUS`` and ``LAMBDA_CONFIG_NAME``.
+    dataset is the local root or repo id. The git ref is ``LAMBDA_GIT_REF``
+    plus ``LAMBDA_GIT_SHA`` when the input was a branch. GPU count and config
+    name come from ``LAMBDA_GPUS`` and ``LAMBDA_CONFIG_NAME``.
     """
     dataset = str(cfg.dataset.root) if cfg.dataset.root else str(cfg.dataset.repo_id)
     git_ref = os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown"
+    git_sha = os.environ.get("LAMBDA_GIT_SHA", "").strip()
     gpus = os.environ.get("LAMBDA_GPUS", "").strip() or "1"
     config = os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or "n/a"
-    run_name = str(cfg.job_name or "train")
     return build_inputs_message(
         dataset=dataset,
         git_ref=git_ref,
         gpus=gpus,
         config=config,
-        run_name=run_name,
+        git_sha=git_sha,
     )
 
 
@@ -677,11 +717,7 @@ class TrainMonitor:
         return True
 
     def _mark_setup_passed(self) -> None:
-        text, blocks = build_setup_status_message(
-            "passed",
-            "training started",
-            resolved_ref=setup_resolved_ref(),
-        )
+        text, blocks = build_setup_status_message("passed", "training started")
         if self.setup_ts:
             self._update(text, blocks, ts=self.setup_ts)
         else:

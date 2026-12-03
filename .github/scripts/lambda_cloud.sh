@@ -14,8 +14,9 @@
 # Operations: list-types, list-instances, list-ssh-keys, resolve, launch, status, terminate
 #
 # Launch refuses any instance type other than gpu_Nx_* for the requested --gpus.
-# The image is omitted so Lambda uses the default Lambda Stack image. Launch
-# polls until status=active and the instance has a public IP. It does not SSH.
+# The image is omitted so Lambda uses the default Lambda Stack image. user_data
+# installs the Lambda guest agent on first boot. Launch polls until
+# status=active and the instance has a public IP. It does not SSH.
 # Terminate polls until the instance is terminated or no longer listed.
 #
 # Environment:
@@ -277,12 +278,123 @@ ranked_candidates() {
     ' <<<"${body}"
 }
 
+# Job summary for the common "nothing is free" exit. The workflow dies here,
+# before a machine exists and before Slack posts. Outside Actions the file is
+# unset and this is a no-op.
+append_no_capacity_summary() {
+    local body=$1
+    local pattern
+    [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
+    pattern="$(gpu_type_pattern)"
+    jq -r \
+        --arg gpus "${GPU_COUNT}" \
+        --arg type "${INSTANCE_TYPE}" \
+        --arg region "${REGION}" \
+        --arg pattern "${pattern}" \
+        '
+        def money:
+            if type != "number" then "-"
+            else
+                floor as $cents
+                | ($cents / 100 | floor) as $dollars
+                | ($cents % 100) as $rem
+                | "$\($dollars).\($rem | if . < 10 then "0\(.)" else "\(.)" end)/hr"
+            end;
+        def cell:
+            tostring | gsub("[|\\n]"; " ");
+        def checked:
+            .data
+            | to_entries
+            | map(select(.key | test($pattern)))
+            | map({
+                type: .key,
+                description: (.value.instance_type.description // ""),
+                price: .value.instance_type.price_cents_per_hour,
+                regions: (
+                    [(.value.regions_with_capacity_available // [])[].name]
+                    | if length == 0 then "none" else join(", ") end
+                )
+              })
+            | sort_by((.price // 999999), .type);
+        def other_rows:
+            .data
+            | to_entries
+            | map(
+                .key as $key
+                | .value as $entry
+                | select($key | test("^gpu_[124]x_[a-z0-9_]+$"))
+                | ($key | capture("^gpu_(?<n>[0-9]+)x_")) as $match
+                | select($match.n != $gpus)
+                | ($entry.regions_with_capacity_available // [])[]
+                | {
+                    gpus: $match.n,
+                    type: $key,
+                    description: ($entry.instance_type.description // ""),
+                    region: .name,
+                    price: $entry.instance_type.price_cents_per_hour
+                  }
+              )
+            | sort_by(.gpus, (.price // 999999), .region, .type);
+        . as $root
+        | ($root | checked) as $checked
+        | ($root | other_rows) as $other
+        | "## No Lambda GPU capacity",
+          "",
+          "Requested **\($gpus)** GPU\(if $gpus == "1" then "" else "s" end).",
+          (
+            if $type == "auto" or $type == "" then
+                "The workflow takes the cheapest `gpu_\($gpus)x_*` machine with capacity, then the region closest to AWS us-west-1."
+            elif $region != "" then
+                "Requested `\($type)` in `\($region)`."
+            else
+                "Requested `\($type)`."
+            end
+          ),
+          "",
+          "No machine was launched. This check runs before the Slack setup message, so the channel stays quiet.",
+          "",
+          "Retry this GPU count later, or dispatch again with a count that still has capacity.",
+          "",
+          "### \($gpus)-GPU types checked",
+          "",
+          "| Instance | Description | Price | Regions with capacity |",
+          "| --- | --- | --- | --- |",
+          (
+            if ($checked | length) == 0 then
+                "| | Lambda returned no `gpu_\($gpus)x_*` types | | |"
+            else
+                $checked[]
+                | "| `\(.type)` | \(.description | cell) | \(.price | money) | \(.regions | cell) |"
+            end
+          ),
+          "",
+          "### Other GPU counts with capacity",
+          "",
+          (
+            if ($other | length) == 0 then
+                "1, 2, and 4 GPUs have no free machines right now."
+            else
+                "| GPUs | Instance | Description | Region | Price |",
+                "| --- | --- | --- | --- | --- |",
+                (
+                    $other[]
+                    | "| \(.gpus) | `\(.type)` | \(.description | cell) | \(.region | cell) | \(.price | money) |"
+                )
+            end
+          ),
+          ""
+        ' <<<"${body}" >> "${GITHUB_STEP_SUMMARY}"
+}
+
 die_no_candidate() {
     local body=$1
     if [[ "${INSTANCE_TYPE}" != "auto" ]]; then
         if [[ "$(jq -r --arg type "${INSTANCE_TYPE}" '.data[$type] == null' <<<"${body}")" == "true" ]]; then
             die "instance type not offered: ${INSTANCE_TYPE}"
         fi
+    fi
+    append_no_capacity_summary "${body}"
+    if [[ "${INSTANCE_TYPE}" != "auto" ]]; then
         if [[ -n "${REGION}" ]]; then
             die "region ${REGION} has no capacity for ${INSTANCE_TYPE}"
         fi
@@ -347,11 +459,13 @@ load_instance_type() {
     description=$(jq -r '.instance_type.description' <<<"${entry}")
 
     if [[ -z "${regions}" ]]; then
+        append_no_capacity_summary "${body}"
         die "no capacity for ${INSTANCE_TYPE}"
     fi
     if [[ -z "${REGION}" ]]; then
         die "region was not selected for ${INSTANCE_TYPE}"
     elif [[ ",${regions}," != *",${REGION},"* ]]; then
+        append_no_capacity_summary "${body}"
         die "region ${REGION} has no capacity for ${INSTANCE_TYPE} (available: ${regions})"
     fi
 
@@ -360,7 +474,7 @@ load_instance_type() {
 }
 
 launch_instance() {
-    local payload body instance_id
+    local payload body instance_id user_data
     [[ -n "${SSH_KEY_NAME}" ]] || die "--ssh-key-name is required for launch"
     [[ ${#INSTANCE_NAME} -le 64 ]] || die "instance name must be 64 characters or fewer"
     require_api_key
@@ -371,6 +485,14 @@ launch_instance() {
     require_matching_gpu_type
     load_instance_type
 
+    # cloud-init runs this as root on first boot. The updater timer stays enabled.
+    user_data=$(cat <<'EOF'
+#cloud-config
+runcmd:
+  - 'curl -fsSL https://lambdalabs-guest-agent.s3.us-west-2.amazonaws.com/scripts/install.sh | bash'
+EOF
+)
+
     payload=$(jq -n \
         --arg region "${REGION}" \
         --arg type "${INSTANCE_TYPE}" \
@@ -378,11 +500,13 @@ launch_instance() {
         --arg name "${INSTANCE_NAME}" \
         --arg run "${GITHUB_RUN_ID:-local}" \
         --arg gpus "${GPU_COUNT}" \
+        --arg user_data "${user_data}" \
         '{
             region_name: $region,
             instance_type_name: $type,
             ssh_key_names: [$key],
             name: $name,
+            user_data: $user_data,
             tags: [
                 {key: "github-run", value: $run},
                 {key: "gpus", value: $gpus}

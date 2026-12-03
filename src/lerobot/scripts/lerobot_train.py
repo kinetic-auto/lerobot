@@ -31,6 +31,7 @@ torchrun --nproc-per-node=8 $(which lerobot-train) \
 import dataclasses
 import functools
 import logging
+import os
 import sys
 import time
 from collections.abc import Iterator, Sequence
@@ -925,230 +926,247 @@ def train(cfg: TrainPipelineConfig):
             monitor = TrainMonitor(cfg)
             monitor.start(step)
 
-    for _ in range(step, cfg.steps):
-        step_start = time.perf_counter()
-        batch = next(dl_iter)
-        preprocessing_start = time.perf_counter()
-        train_tracker.dataloading_s = preprocessing_start - step_start
-        batch = preprocess_batch(batch)
-        train_tracker.preprocessing_s = time.perf_counter() - preprocessing_start
+    try:
+        for _ in range(step, cfg.steps):
+            step_start = time.perf_counter()
+            batch = next(dl_iter)
+            preprocessing_start = time.perf_counter()
+            train_tracker.dataloading_s = preprocessing_start - step_start
+            batch = preprocess_batch(batch)
+            train_tracker.preprocessing_s = time.perf_counter() - preprocessing_start
 
-        train_tracker, _ = update_policy(
-            train_tracker,
-            policy,
-            batch,
-            optimizer,
-            cfg.optimizer.grad_clip_norm,
-            accelerator=accelerator,
-            lr_scheduler=lr_scheduler,
-            sample_weighter=sample_weighter,
-        )
-        train_tracker.step_s = time.perf_counter() - step_start
-
-        # Pull one optimizer step of the live weights into the EMA shadow (main process only).
-        # The shadow tracks optimizer updates, not micro-batches: gate on the sync step under
-        # gradient accumulation, and skip the fp16 steps the scaler discarded (the weights are
-        # unchanged there, so stepping the shadow would decay it against a stale target).
-        if ema is not None and accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
-            ema.step(_ema_parameters(accelerator.unwrap_model(policy)))
-
-        # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
-        # increment `step` here.
-        step += 1
-        if is_main_process():
-            progbar.update(1)
-        train_tracker.step()
-        is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0
-        is_saving_step = should_save_checkpoint(step, cfg.save_freq, cfg.steps)
-        is_env_eval_step = cfg.env_eval_freq > 0 and step % cfg.env_eval_freq == 0
-        is_eval_step = cfg.eval_steps > 0 and eval_dataloader is not None and step % cfg.eval_steps == 0
-        is_test_step = is_saving_step and test_dataloader is not None
-
-        if is_log_step:
-            # Collective reduce must run on every rank, before the main-process gate below.
-            train_tracker.reduce_across_ranks()
-            if is_main_process():
-                if train_tracker.step_s.avg > 0:
-                    train_tracker.samples_per_s = samples_per_step / train_tracker.step_s.avg
-                logging.info(train_tracker)
-                if wandb_logger or monitor is not None:
-                    # Policy sub-losses (latent_loss, action_loss, ...) are aggregated into the
-                    # tracker by update_policy, so to_dict() already carries their windowed,
-                    # rank-reduced averages — no per-step output_dict passthrough needed.
-                    train_log_dict = train_tracker.to_dict()
-                    # Log sample weighting statistics if enabled
-                    if sample_weighter is not None:
-                        weighter_stats = sample_weighter.get_stats()
-                        train_log_dict.update({f"sample_weighting/{k}": v for k, v in weighter_stats.items()})
-                    if ema is not None and ema.cur_decay_value is not None:
-                        train_log_dict["ema/decay"] = ema.cur_decay_value
-                        train_log_dict["ema/step"] = ema.optimization_step
-                    if monitor is not None:
-                        monitor.log_scalars(train_log_dict, step)
-                    if wandb_logger:
-                        wandb_logger.log_dict(train_log_dict, step)
-            train_tracker.reset_averages()
-
-        if is_eval_step:
-            eval_loss = _compute_validation_loss(policy, eval_dataloader, accelerator, preprocess_batch)
-            if is_main_process():
-                logging.info(f"step {step}: eval_loss={eval_loss:.4f}")
-                if monitor is not None:
-                    monitor.log_scalars({"eval_loss": eval_loss}, step=step, mode="eval")
-                if wandb_logger:
-                    wandb_logger.log_dict({"eval_loss": eval_loss}, step=step, mode="eval")
-
-        if is_test_step:
-            test_loss = _compute_validation_loss(policy, test_dataloader, accelerator, preprocess_batch)
-            if is_main_process():
-                logging.info(f"step {step}: test_loss={test_loss:.4f}")
-                if monitor is not None:
-                    monitor.log_scalars({"loss": test_loss}, step=step, mode="test")
-                if wandb_logger:
-                    wandb_logger.log_dict({"test_loss": test_loss}, step=step, mode="eval")
-
-        if cfg.save_checkpoint and is_saving_step:
-            # Collective: every rank participates (gathers / DCP shard writes); rank-0-only file
-            # writes are gated inside save_checkpoint — no rank branches at the call site.
-            if is_main_process():
-                logging.info(f"Checkpoint policy after step {step}")
-            checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
-            save_checkpoint(
-                checkpoint_dir=checkpoint_dir,
-                step=step,
-                cfg=cfg,
-                policy=policy,
-                optimizer=optimizer,
-                scheduler=lr_scheduler,
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
+            train_tracker, _ = update_policy(
+                train_tracker,
+                policy,
+                batch,
+                optimizer,
+                cfg.optimizer.grad_clip_norm,
                 accelerator=accelerator,
-                episode_split=datasets.episode_split,
-                checkpoint_metadata=checkpoint_metadata,
+                lr_scheduler=lr_scheduler,
+                sample_weighter=sample_weighter,
             )
+            train_tracker.step_s = time.perf_counter() - step_start
+
+            # Pull one optimizer step of the live weights into the EMA shadow (main process only).
+            # The shadow tracks optimizer updates, not micro-batches: gate on the sync step under
+            # gradient accumulation, and skip the fp16 steps the scaler discarded (the weights are
+            # unchanged there, so stepping the shadow would decay it against a stale target).
+            if ema is not None and accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
+                ema.step(_ema_parameters(accelerator.unwrap_model(policy)))
+
+            # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
+            # increment `step` here.
+            step += 1
             if is_main_process():
-                if ema is not None:
-                    # Save the shadow for exact resume, plus a directly loadable copy of the EMA
-                    # weights (lerobot-eval --policy.path=<checkpoint>/pretrained_model_ema).
-                    torch.save(ema.state_dict(), checkpoint_dir / TRAINING_STATE_DIR / EMA_STATE_FILENAME)
-                    unwrapped_policy = accelerator.unwrap_model(policy)
-                    ema_dir = checkpoint_dir / f"{PRETRAINED_MODEL_DIR}_ema"
-                    with _ema_weights(ema, unwrapped_policy):
-                        unwrapped_policy.save_pretrained(ema_dir)
-                        unwrapped_policy.config.save_pretrained(ema_dir)
-                        cfg.save_pretrained(ema_dir)
-                        preprocessor.save_pretrained(ema_dir)
-                        postprocessor.save_pretrained(ema_dir)
-                        write_json(checkpoint_metadata, ema_dir / CHECKPOINT_METADATA)
-                update_last_checkpoint(checkpoint_dir)
-                if cfg.save_checkpoint_to_hub:
-                    push_checkpoint_to_hub(
-                        checkpoint_dir,
-                        cfg.policy.repo_id,
-                        private=cfg.policy.private,
-                    )
-                if wandb_logger:
-                    wandb_logger.log_policy(checkpoint_dir)
-            accelerator.wait_for_everyone()
+                progbar.update(1)
+            train_tracker.step()
+            is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0
+            is_saving_step = should_save_checkpoint(step, cfg.save_freq, cfg.steps)
+            is_env_eval_step = cfg.env_eval_freq > 0 and step % cfg.env_eval_freq == 0
+            is_eval_step = cfg.eval_steps > 0 and eval_dataloader is not None and step % cfg.eval_steps == 0
+            is_test_step = is_saving_step and test_dataloader is not None
 
-        if cfg.env and is_env_eval_step:
-            if is_main_process():
-                step_id = get_step_identifier(step, cfg.steps)
-                logging.info(f"Eval policy at step {step}")
-                eval_policy_model = accelerator.unwrap_model(policy)
-                # Evaluate the EMA weights when enabled: the swap happens only on the main
-                # process (the other ranks wait at the barrier below) and is exactly undone
-                # afterwards, so the live weights stay in sync across ranks.
-                use_ema_for_eval = ema is not None and cfg.ema.use_for_eval
-                if use_ema_for_eval:
-                    logging.info("Evaluating the EMA weights")
-                weights_cm = _ema_weights(ema, eval_policy_model) if use_ema_for_eval else nullcontext()
-                with weights_cm, _make_eval_envs(cfg) as eval_env, torch.no_grad(), accelerator.autocast():
-                    eval_info = eval_policy_all(
-                        envs=eval_env,  # dict[suite][task_id] -> vec_env
-                        policy=eval_policy_model,
-                        env_preprocessor=env_preprocessor,
-                        env_postprocessor=env_postprocessor,
-                        preprocessor=preprocessor,
-                        postprocessor=postprocessor,
-                        n_episodes=cfg.eval.n_episodes,
-                        videos_dir=cfg.output_dir / "eval" / f"videos_step_{step_id}",
-                        max_episodes_rendered=4,
-                        start_seed=cfg.seed,
-                        max_parallel_tasks=cfg.env.max_parallel_tasks,
-                    )
-                # overall metrics (suite-agnostic)
-                aggregated = eval_info["overall"]
+            if is_log_step:
+                # Collective reduce must run on every rank, before the main-process gate below.
+                train_tracker.reduce_across_ranks()
+                if is_main_process():
+                    if train_tracker.step_s.avg > 0:
+                        train_tracker.samples_per_s = samples_per_step / train_tracker.step_s.avg
+                    logging.info(train_tracker)
+                    if wandb_logger or monitor is not None:
+                        # Policy sub-losses (latent_loss, action_loss, ...) are aggregated into the
+                        # tracker by update_policy, so to_dict() already carries their windowed,
+                        # rank-reduced averages — no per-step output_dict passthrough needed.
+                        train_log_dict = train_tracker.to_dict()
+                        # Log sample weighting statistics if enabled
+                        if sample_weighter is not None:
+                            weighter_stats = sample_weighter.get_stats()
+                            train_log_dict.update(
+                                {f"sample_weighting/{k}": v for k, v in weighter_stats.items()}
+                            )
+                        if ema is not None and ema.cur_decay_value is not None:
+                            train_log_dict["ema/decay"] = ema.cur_decay_value
+                            train_log_dict["ema/step"] = ema.optimization_step
+                        if monitor is not None:
+                            monitor.log_scalars(train_log_dict, step)
+                        if wandb_logger:
+                            wandb_logger.log_dict(train_log_dict, step)
+                train_tracker.reset_averages()
 
-                # optional: per-suite logging
-                for suite, suite_info in eval_info.items():
-                    logging.info("Suite %s aggregated: %s", suite, suite_info)
+            if is_eval_step:
+                eval_loss = _compute_validation_loss(policy, eval_dataloader, accelerator, preprocess_batch)
+                if is_main_process():
+                    logging.info(f"step {step}: eval_loss={eval_loss:.4f}")
+                    if monitor is not None:
+                        monitor.log_scalars({"eval_loss": eval_loss}, step=step, mode="eval")
+                    if wandb_logger:
+                        wandb_logger.log_dict({"eval_loss": eval_loss}, step=step, mode="eval")
 
-                # meters/tracker
-                eval_metrics = {
-                    "avg_sum_reward": AverageMeter("∑rwrd", ":.3f"),
-                    "pc_success": AverageMeter("success", ":.1f"),
-                    "eval_s": AverageMeter("eval_s", ":.3f"),
-                }
-                eval_tracker = MetricsTracker(
-                    cfg.batch_size,
-                    dataset.num_frames,
-                    dataset.num_episodes,
-                    eval_metrics,
-                    initial_step=step,
-                    dp_world_size=parallel_dims.dp_world_size,
+            if is_test_step:
+                test_loss = _compute_validation_loss(policy, test_dataloader, accelerator, preprocess_batch)
+                if is_main_process():
+                    logging.info(f"step {step}: test_loss={test_loss:.4f}")
+                    if monitor is not None:
+                        monitor.log_scalars({"loss": test_loss}, step=step, mode="test")
+                    if wandb_logger:
+                        wandb_logger.log_dict({"test_loss": test_loss}, step=step, mode="eval")
+
+            if cfg.save_checkpoint and is_saving_step:
+                # Collective: every rank participates (gathers / DCP shard writes); rank-0-only file
+                # writes are gated inside save_checkpoint — no rank branches at the call site.
+                if is_main_process():
+                    logging.info(f"Checkpoint policy after step {step}")
+                checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
+                save_checkpoint(
+                    checkpoint_dir=checkpoint_dir,
+                    step=step,
+                    cfg=cfg,
+                    policy=policy,
+                    optimizer=optimizer,
+                    scheduler=lr_scheduler,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    accelerator=accelerator,
+                    episode_split=datasets.episode_split,
+                    checkpoint_metadata=checkpoint_metadata,
                 )
-                eval_tracker.eval_s = aggregated.pop("eval_s")
-                eval_tracker.avg_sum_reward = aggregated.pop("avg_sum_reward")
-                eval_tracker.pc_success = aggregated.pop("pc_success")
-                if wandb_logger:
-                    wandb_log_dict = {**eval_tracker.to_dict(), **eval_info}
-                    wandb_logger.log_dict(wandb_log_dict, step, mode="eval")
-                    wandb_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
+                if is_main_process():
+                    if ema is not None:
+                        # Save the shadow for exact resume, plus a directly loadable copy of the EMA
+                        # weights (lerobot-eval --policy.path=<checkpoint>/pretrained_model_ema).
+                        torch.save(ema.state_dict(), checkpoint_dir / TRAINING_STATE_DIR / EMA_STATE_FILENAME)
+                        unwrapped_policy = accelerator.unwrap_model(policy)
+                        ema_dir = checkpoint_dir / f"{PRETRAINED_MODEL_DIR}_ema"
+                        with _ema_weights(ema, unwrapped_policy):
+                            unwrapped_policy.save_pretrained(ema_dir)
+                            unwrapped_policy.config.save_pretrained(ema_dir)
+                            cfg.save_pretrained(ema_dir)
+                            preprocessor.save_pretrained(ema_dir)
+                            postprocessor.save_pretrained(ema_dir)
+                            write_json(checkpoint_metadata, ema_dir / CHECKPOINT_METADATA)
+                    update_last_checkpoint(checkpoint_dir)
+                    if os.environ.get("LAMBDA_MODELS_S3", "").strip():
+                        from lerobot.configs.lambda_train import submit_checkpoint_upload
 
-            accelerator.wait_for_everyone()
+                        submit_checkpoint_upload(checkpoint_dir)
+                    if cfg.save_checkpoint_to_hub:
+                        push_checkpoint_to_hub(
+                            checkpoint_dir,
+                            cfg.policy.repo_id,
+                            private=cfg.policy.private,
+                        )
+                    if wandb_logger:
+                        wandb_logger.log_policy(checkpoint_dir)
+                accelerator.wait_for_everyone()
 
-    if is_main_process():
-        progbar.close()
-        logging.info("End of training")
-        if monitor is not None:
-            monitor.finish(step)
+            if cfg.env and is_env_eval_step:
+                if is_main_process():
+                    step_id = get_step_identifier(step, cfg.steps)
+                    logging.info(f"Eval policy at step {step}")
+                    eval_policy_model = accelerator.unwrap_model(policy)
+                    # Evaluate the EMA weights when enabled: the swap happens only on the main
+                    # process (the other ranks wait at the barrier below) and is exactly undone
+                    # afterwards, so the live weights stay in sync across ranks.
+                    use_ema_for_eval = ema is not None and cfg.ema.use_for_eval
+                    if use_ema_for_eval:
+                        logging.info("Evaluating the EMA weights")
+                    weights_cm = _ema_weights(ema, eval_policy_model) if use_ema_for_eval else nullcontext()
+                    with (
+                        weights_cm,
+                        _make_eval_envs(cfg) as eval_env,
+                        torch.no_grad(),
+                        accelerator.autocast(),
+                    ):
+                        eval_info = eval_policy_all(
+                            envs=eval_env,  # dict[suite][task_id] -> vec_env
+                            policy=eval_policy_model,
+                            env_preprocessor=env_preprocessor,
+                            env_postprocessor=env_postprocessor,
+                            preprocessor=preprocessor,
+                            postprocessor=postprocessor,
+                            n_episodes=cfg.eval.n_episodes,
+                            videos_dir=cfg.output_dir / "eval" / f"videos_step_{step_id}",
+                            max_episodes_rendered=4,
+                            start_seed=cfg.seed,
+                            max_parallel_tasks=cfg.env.max_parallel_tasks,
+                        )
+                    # overall metrics (suite-agnostic)
+                    aggregated = eval_info["overall"]
 
-    # --- publish (collective-safe: all ranks; the model commit gathers sharded weights) ---------
-    if getattr(active_cfg, "push_to_hub", False):
-        unwrapped = accelerator.unwrap_model(policy)
-        model_to_publish = unwrapped.get_base_model() if peft_model is not None else unwrapped
-        publish_trained_model(
-            cfg,
-            model_to_publish,
-            preprocessor,
-            postprocessor,
-            dataset.meta,
-            peft_model=unwrapped if peft_model is not None else None,
-        )
+                    # optional: per-suite logging
+                    for suite, suite_info in eval_info.items():
+                        logging.info("Suite %s aggregated: %s", suite, suite_info)
 
-        # The push above ships the live weights; when EMA is on, the weights that were
-        # evaluated are the shadow, so push those too under a sibling `<repo_id>-ema` repo.
-        # The shadow lives on the main process only, so this is rank-0-only by construction.
-        # Non-fatal: the live model is already up if this fails.
-        if ema is not None:
-            ema_repo_id = f"{active_cfg.repo_id}-ema"
-            orig_repo_id = unwrapped.config.repo_id
-            try:
-                unwrapped.config.repo_id = ema_repo_id
-                with _ema_weights(ema, unwrapped):
-                    unwrapped.push_model_to_hub(cfg, dataset_meta=dataset.meta)
-                preprocessor.push_to_hub(ema_repo_id)
-                postprocessor.push_to_hub(ema_repo_id)
-                logging.info("Pushed EMA weights to %s", ema_repo_id)
-            except Exception as exc:  # noqa: BLE001
-                logging.warning("Failed to push EMA weights to %s: %s", ema_repo_id, exc)
-            finally:
-                unwrapped.config.repo_id = orig_repo_id
+                    # meters/tracker
+                    eval_metrics = {
+                        "avg_sum_reward": AverageMeter("∑rwrd", ":.3f"),
+                        "pc_success": AverageMeter("success", ":.1f"),
+                        "eval_s": AverageMeter("eval_s", ":.3f"),
+                    }
+                    eval_tracker = MetricsTracker(
+                        cfg.batch_size,
+                        dataset.num_frames,
+                        dataset.num_episodes,
+                        eval_metrics,
+                        initial_step=step,
+                        dp_world_size=parallel_dims.dp_world_size,
+                    )
+                    eval_tracker.eval_s = aggregated.pop("eval_s")
+                    eval_tracker.avg_sum_reward = aggregated.pop("avg_sum_reward")
+                    eval_tracker.pc_success = aggregated.pop("pc_success")
+                    if wandb_logger:
+                        wandb_log_dict = {**eval_tracker.to_dict(), **eval_info}
+                        wandb_logger.log_dict(wandb_log_dict, step, mode="eval")
+                        wandb_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
 
-    # Properly clean up the distributed process group
-    accelerator.wait_for_everyone()
-    accelerator.end_training()
+                accelerator.wait_for_everyone()
+
+        if is_main_process():
+            progbar.close()
+            logging.info("End of training")
+            if monitor is not None:
+                monitor.finish(step)
+
+        # --- publish (collective-safe: all ranks; the model commit gathers sharded weights) ---------
+        if getattr(active_cfg, "push_to_hub", False):
+            unwrapped = accelerator.unwrap_model(policy)
+            model_to_publish = unwrapped.get_base_model() if peft_model is not None else unwrapped
+            publish_trained_model(
+                cfg,
+                model_to_publish,
+                preprocessor,
+                postprocessor,
+                dataset.meta,
+                peft_model=unwrapped if peft_model is not None else None,
+            )
+
+            # The push above ships the live weights; when EMA is on, the weights that were
+            # evaluated are the shadow, so push those too under a sibling `<repo_id>-ema` repo.
+            # The shadow lives on the main process only, so this is rank-0-only by construction.
+            # Non-fatal: the live model is already up if this fails.
+            if ema is not None:
+                ema_repo_id = f"{active_cfg.repo_id}-ema"
+                orig_repo_id = unwrapped.config.repo_id
+                try:
+                    unwrapped.config.repo_id = ema_repo_id
+                    with _ema_weights(ema, unwrapped):
+                        unwrapped.push_model_to_hub(cfg, dataset_meta=dataset.meta)
+                    preprocessor.push_to_hub(ema_repo_id)
+                    postprocessor.push_to_hub(ema_repo_id)
+                    logging.info("Pushed EMA weights to %s", ema_repo_id)
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("Failed to push EMA weights to %s: %s", ema_repo_id, exc)
+                finally:
+                    unwrapped.config.repo_id = orig_repo_id
+
+        # Properly clean up the distributed process group
+        accelerator.wait_for_everyone()
+        accelerator.end_training()
+    finally:
+        if is_main_process() and os.environ.get("LAMBDA_MODELS_S3", "").strip():
+            from lerobot.configs.lambda_train import finish_checkpoint_uploads
+
+            finish_checkpoint_uploads()
 
 
 def _remote_target_in_argv() -> bool:

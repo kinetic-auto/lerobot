@@ -17,6 +17,10 @@
 
 from __future__ import annotations
 
+import logging
+import subprocess
+import threading
+import time
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,11 +29,15 @@ import pytest
 import yaml
 
 from lerobot.configs.lambda_train import (
+    _publish,
+    checkpoint_s3_uri,
+    finish_checkpoint_uploads,
     load_lambda_train_spec,
     models_s3_uri,
     on_lambda_instance,
     run_name,
     run_stamp,
+    submit_checkpoint_upload,
 )
 from lerobot.configs.types import NormalizationMode
 
@@ -173,6 +181,7 @@ def test_run_name_rejects_an_empty_slug():
         (lambda doc: doc.pop("dataset"), "missing required section 'dataset'"),
         (lambda doc: doc["dataset"].__setitem__("root", "/data/datasets/v3.2.0"), "Unknown dataset"),
         (lambda doc: doc["training"].__setitem__("job_name", "act"), "Unknown training"),
+        (lambda doc: doc["training"].__setitem__("wandb", {"enable": True}), "Unknown training"),
     ],
 )
 def test_rejects_unknown_or_missing_sections(tmp_path: Path, mutate, match: str):
@@ -182,3 +191,81 @@ def test_rejects_unknown_or_missing_sections(tmp_path: Path, mutate, match: str)
     path.write_text(yaml.safe_dump(document))
     with pytest.raises(ValueError, match=match):
         load_lambda_train_spec(path)
+
+
+def test_checkpoint_s3_uri_uses_the_step_name():
+    assert (
+        checkpoint_s3_uri("s3://bucket/models/act/run", Path("model_zoo/set/run/checkpoints/010000"))
+        == "s3://bucket/models/act/run/checkpoints/010000/"
+    )
+    assert (
+        checkpoint_s3_uri("s3://bucket/models/act/run/", Path("checkpoints/020000"))
+        == "s3://bucket/models/act/run/checkpoints/020000/"
+    )
+
+
+def test_submit_checkpoint_upload_returns_before_sync_finishes(monkeypatch, tmp_path: Path):
+    started = threading.Event()
+    release = threading.Event()
+    commands: list[list[str]] = []
+
+    def slow_run(cmd, check=False):
+        commands.append(list(cmd))
+        started.set()
+        assert release.wait(5)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setenv("LAMBDA_MODELS_S3", "s3://bucket/models/act/run")
+    monkeypatch.setattr("lerobot.configs.lambda_train.subprocess.run", slow_run)
+    checkpoint = tmp_path / "010000"
+    checkpoint.mkdir()
+    try:
+        started_at = time.perf_counter()
+        submit_checkpoint_upload(checkpoint)
+        elapsed = time.perf_counter() - started_at
+        assert elapsed < 0.5
+        assert started.wait(2)
+    finally:
+        release.set()
+        finish_checkpoint_uploads()
+    assert commands == [
+        ["aws", "s3", "sync", f"{checkpoint}/", "s3://bucket/models/act/run/checkpoints/010000/"]
+    ]
+
+
+def test_failed_checkpoint_upload_is_logged(monkeypatch, tmp_path: Path, caplog):
+    def fail(cmd, check=False):
+        return subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setenv("LAMBDA_MODELS_S3", "s3://bucket/models/act/run/")
+    monkeypatch.setattr("lerobot.configs.lambda_train.subprocess.run", fail)
+    checkpoint = tmp_path / "010000"
+    checkpoint.mkdir()
+    with caplog.at_level(logging.ERROR, logger="lerobot.configs.lambda_train"):
+        submit_checkpoint_upload(checkpoint)
+        finish_checkpoint_uploads()
+    assert "checkpoint upload failed (1)" in caplog.text
+
+
+def test_publish_excludes_checkpoints(monkeypatch, tmp_path: Path):
+    commands: list[list[str]] = []
+
+    def fake_run(cmd, check=False):
+        commands.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("lerobot.configs.lambda_train.subprocess.run", fake_run)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    _publish(run_dir, "s3://bucket/models/act/run")
+    assert commands == [
+        [
+            "aws",
+            "s3",
+            "sync",
+            f"{run_dir}/",
+            "s3://bucket/models/act/run/",
+            "--exclude",
+            "checkpoints/*",
+        ]
+    ]

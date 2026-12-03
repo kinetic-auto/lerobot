@@ -26,7 +26,5 @@ training:
   log_freq: 200
   accelerator:
     mixed_precision: bf16
-  wandb:
-    enable: false
   monitor:
     enable: true

@@ -25,8 +25,8 @@ Example:
 ```shell
 python -m lerobot.scripts.slack_alert post-inputs \\
   --dataset s3://bucket/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/ \\
-  --git-ref feat/tensorboard-training --gpus 1 \\
-  --config act-chunk100.yaml --run-name act-chunk100
+  --git-ref feat/tensorboard-training --git-sha <40-hex> --gpus 1 \\
+  --config act-chunk100.yaml
 python -m lerobot.scripts.slack_alert set-status \\
   --thread-ts 1710000000.000100 --status running \\
   --detail "resolving a 1-GPU instance"
@@ -48,7 +48,6 @@ from lerobot.common.train_monitor import (
     SLACK_TOKEN_ENV,
     build_inputs_message,
     build_setup_status_message,
-    setup_resolved_ref,
 )
 
 
@@ -58,9 +57,9 @@ def post_inputs(
     git_ref: str,
     gpus: str,
     config: str,
-    run_name: str,
     token: str,
     channel: str,
+    git_sha: str = "",
 ) -> str | None:
     """Post the parent message. Returns the thread timestamp, or None when Slack skips."""
     text, blocks = build_inputs_message(
@@ -68,7 +67,7 @@ def post_inputs(
         git_ref=git_ref,
         gpus=gpus,
         config=config,
-        run_name=run_name,
+        git_sha=git_sha,
     )
     response = _api(token, "chat.postMessage", {"channel": channel, "text": text, "blocks": blocks})
     if response is None:
@@ -87,7 +86,7 @@ def set_setup_status(
     channel: str,
 ) -> str | None:
     """Post or update the setup reply. Returns the reply timestamp, or None when Slack skips."""
-    text, blocks = build_setup_status_message(status, detail, resolved_ref=setup_resolved_ref())
+    text, blocks = build_setup_status_message(status, detail)
     if status_ts:
         response = _api(
             token,
@@ -114,9 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     post = sub.add_parser("post-inputs")
     post.add_argument("--dataset", required=True)
     post.add_argument("--git-ref", required=True)
+    post.add_argument("--git-sha", default="")
     post.add_argument("--gpus", required=True)
     post.add_argument("--config", required=True)
-    post.add_argument("--run-name", required=True)
 
     status = sub.add_parser("set-status")
     status.add_argument("--thread-ts", required=True)
@@ -137,9 +136,9 @@ def main(argv: list[str] | None = None) -> int:
             git_ref=args.git_ref,
             gpus=args.gpus,
             config=args.config,
-            run_name=args.run_name,
             token=token,
             channel=channel,
+            git_sha=args.git_sha,
         )
         if thread_ts:
             print(f"thread_ts={thread_ts}")

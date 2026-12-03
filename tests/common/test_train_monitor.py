@@ -23,6 +23,7 @@ from lerobot.common.train_monitor import (
     build_monitor_message,
     build_setup_status_message,
     build_status_message,
+    git_ref_row,
     metadata_rows,
     resolved_git_ref,
 )
@@ -65,8 +66,8 @@ def _link_urls(blocks: object) -> list[str]:
 def test_kv_message_uses_the_section_icon():
     text, blocks = build_kv_message("model", {"policy": "act"})
 
-    assert text == ":brain: Model\npolicy: act"
-    assert blocks[0]["text"]["text"] == "*:brain: Model*"
+    assert text == "MODEL :brain:\npolicy: act"
+    assert blocks[0]["text"]["text"] == "*MODEL :brain:*"
     assert blocks[1]["type"] == "table"
 
 
@@ -88,12 +89,13 @@ def test_metadata_rows_include_run_fields(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     rows = dict(metadata_rows(_config(tmp_path)))
 
-    assert rows["dataset"] == "user/dataset"
+    assert "dataset" not in rows
     assert rows["policy"] == "act"
     assert rows["log_freq"] == "200"
     assert rows["save_freq"] == "10000"
-    assert rows["output_dir"] == "model_zoo/dataset/custom-job"
-    assert rows["tensorboard"] == "model_zoo/dataset/custom-job/tensorboard"
+    assert "output_dir" not in rows
+    assert "tensorboard" not in rows
+    assert "wandb" not in rows
     assert rows["s3"] == "s3://lerobot-train-outputs/model_zoo/dataset/custom-job/"
     assert rows["hostname"] == "train-box"
     assert "sha" not in rows
@@ -102,24 +104,82 @@ def test_metadata_rows_include_run_fields(tmp_path, monkeypatch):
     assert "backbone" in rows
 
 
-def test_inputs_message_links_the_dataset():
+def test_lambda_host_fields_use_the_instance(tmp_path, monkeypatch):
+    monkeypatch.setattr("lerobot.common.train_monitor.host_name", lambda: "container-id")
+    monkeypatch.setenv("LAMBDA_GPUS", "1")
+    monkeypatch.setenv("LAMBDA_HOSTNAME", "lambda-box")
+    monkeypatch.setenv("LAMBDA_IP", "203.0.113.10")
+    monkeypatch.setenv("LAMBDA_REGION", "us-west-1")
+    monkeypatch.setenv("LAMBDA_GPU_MODEL", "gpu_1x_a10")
+    rows = dict(metadata_rows(_config(tmp_path)))
+
+    assert rows["hostname"] == "lambda-box"
+    assert rows["ip"] == "203.0.113.10"
+    assert rows["region"] == "us-west-1"
+    assert rows["gpu_model"] == "gpu_1x_a10"
+    assert rows["gpus"] == "1"
+    assert "container-id" not in rows.values()
+
+
+def test_inputs_message_links_the_dataset(monkeypatch):
+    monkeypatch.delenv("LAMBDA_WORKFLOW_URL", raising=False)
     text, blocks = build_inputs_message(
         dataset="s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/",
         git_ref="feat/tensorboard-training",
         gpus="1",
         config="act-chunk100.yaml",
-        run_name="act-chunk100",
     )
 
-    assert text.startswith(":robot_face: Training act-chunk100\n")
+    assert text.startswith("WORKFLOW :robot_face:\n")
     assert "git ref: feat/tensorboard-training" in text
     assert "gpus: 1" in text
-    assert blocks[0]["text"]["text"] == "*:robot_face: Training act-chunk100*"
+    assert "run name:" not in text
+    assert blocks[0]["text"]["text"] == "*WORKFLOW :robot_face:*"
     assert blocks[1]["type"] == "table"
     assert _link_urls(blocks) == [
         "https://s3.console.aws.amazon.com/s3/buckets/kinetic-robotics-learning"
-        "?region=us-west-1&prefix=datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/"
+        "?region=us-west-1&prefix=datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/",
+        "https://github.com/kinetic-auto/lerobot/tree/feat/tensorboard-training",
     ]
+
+
+def test_branch_ref_shows_the_resolved_sha_and_links_the_key():
+    sha = "a" * 40
+    _key, value, _value_url, key_url = git_ref_row("feat/tensorboard-training", sha)
+    text, blocks = build_inputs_message(
+        dataset="s3://bucket/datasets/set/",
+        git_ref="feat/tensorboard-training",
+        gpus="1",
+        config="example.yaml",
+        git_sha=sha,
+    )
+
+    assert value == f"feat/tensorboard-training\n{sha}"
+    assert key_url == f"https://github.com/kinetic-auto/lerobot/commit/{sha}"
+    assert f"git ref: feat/tensorboard-training\n{sha}" in text
+    assert "run name:" not in text
+    assert _link_urls(blocks)[1] == key_url
+
+
+def test_sha_ref_links_the_key_to_that_commit():
+    sha = "b" * 40
+    _key, value, _value_url, key_url = git_ref_row(sha)
+    assert value == sha
+    assert key_url == f"https://github.com/kinetic-auto/lerobot/commit/{sha}"
+
+
+def test_inputs_message_links_the_workflow_job(monkeypatch):
+    job = "https://github.com/kinetic-auto/lerobot/actions/runs/1/job/2"
+    monkeypatch.setenv("LAMBDA_WORKFLOW_URL", job)
+    text, blocks = build_inputs_message(
+        dataset="s3://bucket/datasets/set/",
+        git_ref="feat/tensorboard-training",
+        gpus="1",
+        config="example.yaml",
+    )
+
+    assert text.startswith(f"WORKFLOW :robot_face: {job}\n")
+    assert blocks[0]["text"]["text"] == f"*<{job}|WORKFLOW> :robot_face:*"
 
 
 def test_status_message_is_status_and_detail():
@@ -151,16 +211,22 @@ def test_resolved_git_ref_uses_the_full_sha_when_detached(monkeypatch):
     assert resolved_git_ref() == full
 
 
-def test_setup_status_is_separate_from_training_status():
-    text, blocks = build_setup_status_message(
-        "failed",
-        "could not resolve a 1-GPU instance",
-        resolved_ref="a" * 40,
-    )
+def test_setup_status_is_green_without_the_ref():
+    text, blocks = build_setup_status_message("running", "syncing the dataset")
 
-    assert text == (
-        ":hammer_and_wrench: setup failed  |  " + ("a" * 40) + "  |  could not resolve a 1-GPU instance"
-    )
+    assert text == ":large_green_circle: setup running  |  syncing the dataset"
+    assert blocks == [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"*{text}*"},
+        }
+    ]
+
+
+def test_setup_status_is_red_on_failure():
+    text, blocks = build_setup_status_message("failed", "could not resolve a 1-GPU instance")
+
+    assert text == ":red_circle: setup failed  |  could not resolve a 1-GPU instance"
     assert blocks == [
         {
             "type": "section",
@@ -174,7 +240,7 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     monkeypatch.setattr("lerobot.common.train_monitor.host_name", lambda: "train-box")
     monkeypatch.setenv("LAMBDA_GIT_REF", "feat/tensorboard-training")
     monkeypatch.delenv("LAMBDA_RESOLVED_REF", raising=False)
-    for name in ("LAMBDA_GPUS", "LAMBDA_CONFIG_NAME"):
+    for name in ("LAMBDA_GPUS", "LAMBDA_CONFIG_NAME", "LAMBDA_WORKFLOW_URL"):
         monkeypatch.delenv(name, raising=False)
     cfg = _config(tmp_path)
     client = MagicMock()
@@ -195,30 +261,34 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     parent = posts[0].kwargs
     assert parent["channel"] == "C1"
     assert "thread_ts" not in parent
-    assert parent["text"].startswith(":robot_face: Training custom-job\n")
+    assert parent["text"].startswith("WORKFLOW :robot_face:\n")
     assert "dataset: user/dataset" in parent["text"]
     assert "git ref: feat/tensorboard-training" in parent["text"]
     assert "gpus: 1" in parent["text"]
     assert "config: n/a" in parent["text"]
-    assert "run name: custom-job" in parent["text"]
-    assert parent["blocks"][0]["text"]["text"] == "*:robot_face: Training custom-job*"
+    assert "run name:" not in parent["text"]
+    assert parent["blocks"][0]["text"]["text"] == "*WORKFLOW :robot_face:*"
     assert parent["blocks"][1]["type"] == "table"
     setup_reply = posts[1].kwargs
     assert setup_reply["thread_ts"] == "1710000000.000100"
-    assert setup_reply["text"] == ":hammer_and_wrench: setup passed  |  training started"
+    assert setup_reply["text"] == ":large_green_circle: setup passed  |  training started"
     headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[2:6]]
     assert headings == [
-        "*:brain: Model*",
-        "*:file_folder: Data*",
-        "*:gear: Training*",
-        "*:computer: Host*",
+        "*MODEL :brain:*",
+        "*DATA :file_folder:*",
+        "*TRAINING :gear:*",
+        "*HOST :computer:*",
     ]
     for post in posts[2:6]:
         assert post.kwargs["thread_ts"] == "1710000000.000100"
         assert post.kwargs["blocks"][1]["type"] == "table"
     training = posts[4].kwargs
     assert "hostname" not in training["text"]
-    assert "dataset: user/dataset" in posts[3].kwargs["text"]
+    assert "wandb" not in training["text"]
+    assert "output_dir" not in training["text"]
+    assert "tensorboard" not in training["text"]
+    assert "image_transforms: false" in posts[3].kwargs["text"]
+    assert "dataset: user/dataset" not in posts[3].kwargs["text"]
     assert "hostname: train-box" in posts[5].kwargs["text"]
     assert "sha:" not in posts[5].kwargs["text"]
     monitor_reply = posts[6].kwargs
@@ -263,15 +333,15 @@ def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, 
     assert len(posts) == 5
     headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[:4]]
     assert headings == [
-        "*:brain: Model*",
-        "*:file_folder: Data*",
-        "*:gear: Training*",
-        "*:computer: Host*",
+        "*MODEL :brain:*",
+        "*DATA :file_folder:*",
+        "*TRAINING :gear:*",
+        "*HOST :computer:*",
     ]
     assert posts[4].kwargs["text"].startswith(":bar_chart: running  |  0%  |  ")
     setup = client.chat_update.call_args.kwargs
     assert setup["ts"] == "1710000000.000150"
-    assert setup["text"] == ":hammer_and_wrench: setup passed  |  training started"
+    assert setup["text"] == ":large_green_circle: setup passed  |  training started"
     assert all(block["type"] != "image" for block in setup["blocks"])
     saved = load_json(cfg.output_dir / "monitor" / "slack_thread.json")
     assert saved["thread_ts"] == "1710000000.000100"
@@ -388,7 +458,7 @@ def test_web_client_posts_parent(tmp_path, monkeypatch):
     client = created["client"]
     assert isinstance(client, _Client)
     assert client.calls[0]["channel"] == "C1"
-    assert str(client.calls[0]["text"]).startswith(":robot_face: Training custom-job")
+    assert str(client.calls[0]["text"]).startswith("WORKFLOW :robot_face:")
     assert "thread_ts" not in client.calls[0]
     assert client.calls[1]["thread_ts"] == "1.1"
 
@@ -422,7 +492,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     posts = client.chat_postMessage.call_args_list
     assert len(posts) == 7
     assert "thread_ts" not in posts[0].kwargs
-    assert posts[1].kwargs["text"].startswith(":hammer_and_wrench: setup passed")
+    assert posts[1].kwargs["text"].startswith(":large_green_circle: setup passed")
     assert posts[6].kwargs["text"].startswith(":bar_chart: running")
     assert posts[6].kwargs["thread_ts"] == "1710000000.000100"
 

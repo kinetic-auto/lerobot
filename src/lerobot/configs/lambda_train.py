@@ -22,11 +22,14 @@ yaml does not name it. The local directory is ``/data/datasets/<leaf>``.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
@@ -38,7 +41,7 @@ import yaml  # type: ignore[import-untyped]
 
 import lerobot.policies.act.configuration_act  # noqa: F401  registers the "act" choice
 from lerobot.configs.accelerator import AcceleratorConfig
-from lerobot.configs.default import DatasetConfig, MonitorConfig, WandBConfig
+from lerobot.configs.default import DatasetConfig, MonitorConfig
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.configs.types import NormalizationMode
@@ -53,16 +56,16 @@ _LEGACY_DATASET_S3 = re.compile(
     r"(?P<hw>[^/]+)/(?P<task>[^/]+)/(?P<env>[^/]+)/(?P<ref>[^/]+)/?$"
 )
 _IMAGE_TRANSFORM_FIELDS = frozenset({"enable", "max_num_transforms"})
-_TRAINING_FIELDS = frozenset(
-    {"batch_size", "steps", "save_freq", "log_freq", "accelerator", "wandb", "monitor"}
-)
+_TRAINING_FIELDS = frozenset({"batch_size", "steps", "save_freq", "log_freq", "accelerator", "monitor"})
 _ACCELERATOR_FIELDS = frozenset({"mixed_precision"})
-_WANDB_FIELDS = frozenset({"enable"})
 _MONITOR_FIELDS = frozenset({"enable"})
 _PACIFIC = ZoneInfo("America/Los_Angeles")
 _RUN_STAMP = re.compile(r"^\d{6}-\d{6}$")
 _RUN_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 _SLACK_CHANNEL = "C0CLNAGR3H8"
+logger = logging.getLogger(__name__)
+_checkpoint_uploads: ThreadPoolExecutor | None = None
+_checkpoint_upload_lock = threading.Lock()
 
 
 @dataclass
@@ -115,7 +118,6 @@ def load_lambda_train_spec(path: str | Path) -> LambdaTrainSpec:
         policy=_parse_policy(_require_mapping(model["policy"], "model.policy")),
         backbone=str(model["backbone"]),
         accelerator=_parse_accelerator(training.get("accelerator")),
-        wandb=_parse_wandb(training.get("wandb")),
         monitor=_parse_monitor(training.get("monitor")),
         **_training_scalars(training),
     )
@@ -240,7 +242,7 @@ def _run_on_instance(config_path: str) -> None:
     os.environ["LAMBDA_MODELS_S3"] = models_s3
     os.environ.setdefault("SLACK_CHANNEL", _SLACK_CHANNEL)
     gpus = os.environ.get("LAMBDA_GPUS", "1").strip()
-    thread_ts, setup_ts = _open_slack(spec.dataset_s3, gpus, config_name, name)
+    thread_ts, setup_ts = _open_slack(spec.dataset_s3, gpus, config_name)
 
     try:
         with _log_group("sync dataset"):
@@ -261,7 +263,7 @@ def _run_on_instance(config_path: str) -> None:
         _publish(Path("model_zoo") / spec.cfg.dataset_name / name, models_s3)
 
 
-def _open_slack(dataset_s3: str, gpus: str, config_name: str, run: str) -> tuple[str, str]:
+def _open_slack(dataset_s3: str, gpus: str, config_name: str) -> tuple[str, str]:
     from lerobot.scripts.slack_alert import post_inputs, set_setup_status
 
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
@@ -273,9 +275,9 @@ def _open_slack(dataset_s3: str, gpus: str, config_name: str, run: str) -> tuple
         git_ref=os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown",
         gpus=gpus,
         config=config_name,
-        run_name=run,
         token=token,
         channel=channel,
+        git_sha=os.environ.get("LAMBDA_GIT_SHA", "").strip(),
     )
     if not thread_ts:
         return "", ""
@@ -353,21 +355,72 @@ def _launch_training(config_path: str, gpus: str) -> None:
         raise SystemExit(result.returncode)
 
 
+def checkpoint_s3_uri(models_s3: str, checkpoint_dir: Path) -> str:
+    """S3 prefix for one checkpoint step directory."""
+    prefix = models_s3 if models_s3.endswith("/") else f"{models_s3}/"
+    return f"{prefix}checkpoints/{checkpoint_dir.name}/"
+
+
+def submit_checkpoint_upload(checkpoint_dir: Path) -> None:
+    """Queue one checkpoint sync and return. A later checkpoint waits behind it."""
+    models_s3 = os.environ.get("LAMBDA_MODELS_S3", "").strip()
+    if not models_s3:
+        return
+    dest = checkpoint_s3_uri(models_s3, checkpoint_dir)
+    logger.info("queued checkpoint upload %s", dest)
+    _checkpoint_executor().submit(_sync_checkpoint, checkpoint_dir, dest)
+
+
+def finish_checkpoint_uploads() -> None:
+    """Wait for queued checkpoint uploads. A failed upload does not raise."""
+    global _checkpoint_uploads
+    with _checkpoint_upload_lock:
+        executor = _checkpoint_uploads
+        _checkpoint_uploads = None
+    if executor is not None:
+        executor.shutdown(wait=True)
+
+
+def _checkpoint_executor() -> ThreadPoolExecutor:
+    global _checkpoint_uploads
+    with _checkpoint_upload_lock:
+        if _checkpoint_uploads is None:
+            _checkpoint_uploads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-upload")
+        return _checkpoint_uploads
+
+
+def _sync_checkpoint(checkpoint_dir: Path, dest: str) -> None:
+    """Upload one checkpoint directory. Failures are logged for the training thread."""
+    try:
+        result = subprocess.run(
+            ["aws", "s3", "sync", f"{checkpoint_dir}/", dest],
+            check=False,
+        )
+    except Exception:
+        logger.exception("checkpoint upload failed: %s", dest)
+        return
+    if result.returncode != 0:
+        logger.error("checkpoint upload failed (%s): %s", result.returncode, dest)
+        return
+    logger.info("uploaded checkpoint %s", dest)
+
+
 def _publish(run_dir: Path, models_s3: str) -> None:
+    """Sync the run directory after checkpoint uploads have finished.
+
+    Checkpoint directories are already uploaded as they are written, so this
+    sync skips them.
+    """
     if not run_dir.is_dir():
         raise SystemExit(f"training finished without {run_dir}")
-    listed = subprocess.run(
-        ["aws", "s3", "ls", models_s3, "--recursive"],
+    dest = models_s3 if models_s3.endswith("/") else f"{models_s3}/"
+    result = subprocess.run(
+        ["aws", "s3", "sync", f"{run_dir}/", dest, "--exclude", "checkpoints/*"],
         check=False,
-        capture_output=True,
-        text=True,
     )
-    if listed.stdout.strip():
-        raise SystemExit(f"refusing to overwrite {models_s3}")
-    result = subprocess.run(["aws", "s3", "sync", f"{run_dir}/", models_s3], check=False)
     if result.returncode != 0:
         raise SystemExit(f"publishing {run_dir} failed ({result.returncode})")
-    print(f"published {models_s3}", flush=True)
+    print(f"published {dest}", flush=True)
 
 
 @contextmanager
@@ -481,16 +534,6 @@ def _parse_accelerator(raw: Any) -> AcceleratorConfig:
     if "mixed_precision" not in raw:
         return AcceleratorConfig()
     return AcceleratorConfig(mixed_precision=str(raw["mixed_precision"]))
-
-
-def _parse_wandb(raw: Any) -> WandBConfig:
-    if raw is None:
-        return WandBConfig()
-    raw = _require_mapping(raw, "training.wandb")
-    _reject_unknown(raw, _WANDB_FIELDS, "training.wandb")
-    if "enable" not in raw:
-        return WandBConfig()
-    return WandBConfig(enable=bool(raw["enable"]))
 
 
 def _parse_monitor(raw: Any) -> MonitorConfig:

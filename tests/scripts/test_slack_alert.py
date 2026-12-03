@@ -33,8 +33,6 @@ def test_post_inputs_skips_without_a_token(monkeypatch, capsys):
             "1",
             "--config",
             "act-chunk100.yaml",
-            "--run-name",
-            "act-chunk100",
         ]
     )
 
@@ -43,7 +41,6 @@ def test_post_inputs_skips_without_a_token(monkeypatch, capsys):
 
 
 def test_set_status_posts_the_first_reply(monkeypatch, capsys):
-    monkeypatch.setattr("lerobot.scripts.slack_alert.setup_resolved_ref", lambda: "feat/tensorboard-training")
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
     monkeypatch.setenv("SLACK_CHANNEL", "C1")
     seen: dict[str, object] = {}
@@ -81,9 +78,7 @@ def test_set_status_posts_the_first_reply(monkeypatch, capsys):
     body = seen["body"]
     assert isinstance(body, dict)
     assert body["thread_ts"] == "1710000000.000100"
-    assert body["text"] == (
-        ":hammer_and_wrench: setup running  |  feat/tensorboard-training  |  resolving a 1-GPU instance"
-    )
+    assert body["text"] == (":large_green_circle: setup running  |  resolving a 1-GPU instance")
     assert request_has_no_token(seen)
 
 

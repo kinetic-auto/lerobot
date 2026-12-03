@@ -9,6 +9,10 @@
 # The published run is <YYMMDD-HHMMSS>_<yaml filename>, without the
 # directory or extension.
 #
+# Push ignores the dispatch inputs and uses the PUSH SHORT-CIRCUIT literals,
+# then hands the train to tmux. Edit the literals to probe another GPU count,
+# dataset, or yaml.
+#
 # Requires repository secrets:
 #   gh secret set LAMBDA_CLOUD_API_KEY --repo kinetic-auto/lerobot
 #   gh secret set AWS_ACCESS_KEY_ID --repo kinetic-auto/lerobot
@@ -19,6 +23,9 @@
 name: Lambda train
 
 on:
+  push:
+    branches:
+      - feat/tensorboard-training
   workflow_dispatch:
     inputs:
       ref:
@@ -59,7 +66,8 @@ jobs:
       - name: Checkout ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          # PUSH SHORT-CIRCUIT ref. Dispatch uses inputs.ref.
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'feat/tensorboard-training' }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -96,9 +104,17 @@ jobs:
         id: instance
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
-          GPUS: ${{ inputs.gpus }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_GPUS: ${{ inputs.gpus }}
+          # PUSH SHORT-CIRCUIT gpus.
+          PUSH_GPUS: "2"
         run: |
           set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            GPUS="${PUSH_GPUS}"
+          else
+            GPUS="${INPUT_GPUS}"
+          fi
           echo "resolve gpus=${GPUS}"
           resolve_out="$(mktemp)"
           trap 'rm -f "${resolve_out}"' EXIT
@@ -120,10 +136,21 @@ jobs:
       - name: Check dataset and yaml
         id: inputs
         env:
-          DATASET: ${{ inputs.dataset }}
-          CONFIG: ${{ inputs.config }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DATASET: ${{ inputs.dataset }}
+          INPUT_CONFIG: ${{ inputs.config }}
+          # PUSH SHORT-CIRCUIT dataset and yaml filename.
+          PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v3.2.0/
+          PUSH_CONFIG: quick-example.yaml
         run: |
           set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            DATASET="${PUSH_DATASET}"
+            CONFIG="${PUSH_CONFIG}"
+          else
+            DATASET="${INPUT_DATASET}"
+            CONFIG="${INPUT_CONFIG}"
+          fi
           echo "check dataset=${DATASET}"
           echo "check config=${CONFIG}"
           if [[ ! "${DATASET}" =~ ^s3://[A-Za-z0-9][A-Za-z0-9.-]{1,61}[A-Za-z0-9]/[^[:space:]/][^[:space:]]*$ ]]; then
@@ -162,7 +189,7 @@ jobs:
           CONFIG_PATH: ${{ steps.inputs.outputs.config_path }}
           DATASET_S3: ${{ steps.inputs.outputs.dataset }}
           GPUS: ${{ steps.instance.outputs.gpus }}
-          GIT_REF: ${{ inputs.ref }}
+          GIT_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'feat/tensorboard-training' }}
           GIT_SHA: ${{ steps.ref.outputs.sha }}
           RESOLVED_REF: ${{ steps.ref.outputs.branch }}
           INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}

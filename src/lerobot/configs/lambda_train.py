@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo
 import yaml  # type: ignore[import-untyped]
 
 import lerobot.policies.act.configuration_act  # noqa: F401  registers the "act" choice
+import lerobot.policies.kinetic_act.configuration_kinetic_act  # noqa: F401  registers "kinetic_act"
 from lerobot.configs.accelerator import AcceleratorConfig
 from lerobot.configs.default import DatasetConfig, MonitorConfig
 from lerobot.configs.policies import PreTrainedConfig

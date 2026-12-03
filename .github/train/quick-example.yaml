@@ -1,0 +1,30 @@
+# Short Lambda kinetic_act run. 5000 steps is 5% of example.yaml.
+# The dataset object comes from the workflow, not this file.
+model:
+  backbone: resnet18
+  policy:
+    type: kinetic_act
+    chunk_size: 100
+    n_action_steps: 100
+    kl_weight: 10.0
+    normalization_mapping:
+      ACTION: MEAN_STD
+      STATE: MEAN_STD
+      VISUAL: IDENTITY
+dataset:
+  image_transforms:
+    enable: true
+    max_num_transforms: 3
+  split_ratio: [0.9, 0.0, 0.1]
+  # The ResNet expects 3-channel images. This depth camera is 1 channel.
+  exclude_features:
+    - observation.images.realsense_depth
+training:
+  batch_size: 8
+  steps: 5000
+  save_freq: 10000
+  log_freq: 200
+  accelerator:
+    mixed_precision: bf16
+  monitor:
+    enable: true

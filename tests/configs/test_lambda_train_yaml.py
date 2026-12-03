@@ -44,6 +44,7 @@ from lerobot.configs.types import NormalizationMode
 _STAMP = "261202-140653"
 
 _EXAMPLE = Path(__file__).resolve().parents[2] / ".github" / "train" / "example.yaml"
+_QUICK = Path(__file__).resolve().parents[2] / ".github" / "train" / "quick-example.yaml"
 
 
 def _load_document() -> dict:
@@ -115,6 +116,16 @@ def test_example_yaml_maps_setup_script_args(monkeypatch):
     assert cfg.accelerator.mixed_precision == "bf16"
     assert cfg.wandb.enable is False
     assert cfg.monitor.enable is True
+
+
+def test_quick_example_is_a_short_kinetic_act_run(monkeypatch):
+    monkeypatch.setenv("LAMBDA_DATASET_S3", "s3://bucket/datasets/v3.2.0")
+    spec = load_lambda_train_spec(_QUICK)
+
+    assert spec.cfg.policy is not None
+    assert spec.cfg.policy.type == "kinetic_act"
+    assert spec.cfg.steps == 5_000
+    assert spec.cfg.steps == 100_000 // 20
 
 
 def test_validate_keeps_explicit_output_dir(monkeypatch, tmp_path: Path):

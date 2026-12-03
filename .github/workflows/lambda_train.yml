@@ -43,7 +43,7 @@ on:
           - "2"
           - "4"
 
-# A second push waits. It does not cancel a run that already launched a box.
+# A second run waits. It does not cancel a run that already launched a box.
 concurrency:
   group: lambda-train-setup
   cancel-in-progress: false
@@ -59,36 +59,15 @@ jobs:
     env:
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
       SLACK_CHANNEL: C0CLNAGR3H8
-    outputs:
-      ref: ${{ steps.sha.outputs.sha }}
-      models_s3: ${{ steps.launch.outputs.models_s3 }}
-      gpus: ${{ steps.launch.outputs.gpus }}
     steps:
-      - name: Check Slack token
-        run: |
-          set -euo pipefail
-          if [[ -z "${SLACK_BOT_TOKEN}" ]]; then
-            echo "error: SLACK_BOT_TOKEN secret is empty" >&2
-            exit 1
-          fi
-          if [[ -z "${SLACK_CHANNEL}" ]]; then
-            echo "error: SLACK_CHANNEL is empty" >&2
-            exit 1
-          fi
-          response="$(curl -sS -X POST https://slack.com/api/auth.test \
-            -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
-            -H "Content-type: application/json; charset=utf-8")"
-          printf '%s' "${response}" | python3 -c 'import json,sys; data=json.loads(sys.stdin.read()); ok=bool(data.get("ok")); err=data.get("error") or "auth.test failed"; print("slack_auth=ok" if ok else "slack_auth="+err); raise SystemExit(0 if ok else 1)'
-
       - name: Checkout ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'feat/tensorboard-training' }}
+          ref: ${{ inputs.ref }}
           fetch-depth: 1
           persist-credentials: false
 
       - name: Show checkout
-        id: sha
         run: |
           set -euo pipefail
           abbrev="$(git rev-parse --abbrev-ref HEAD)"
@@ -100,46 +79,21 @@ jobs:
           else
             echo "detached=false"
           fi
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
       - name: Launch, train, publish, terminate
-        id: launch
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-west-1
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_CONFIG: ${{ inputs.config }}
-          INPUT_GPUS: ${{ inputs.gpus }}
-          GIT_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'feat/tensorboard-training' }}
-          # PUSH SHORT-CIRCUIT. Dispatch uses the inputs above.
-          PUSH_CONFIG: act-chunk100.yaml
-          PUSH_GPUS: "1"
+          CONFIG_NAME: ${{ inputs.config }}
+          GPUS: ${{ inputs.gpus }}
+          GIT_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME}" == "push" ]]; then
-            CONFIG_NAME="${PUSH_CONFIG}"
-            GPUS="${PUSH_GPUS}"
-          else
-            CONFIG_NAME="${INPUT_CONFIG}"
-            GPUS="${INPUT_GPUS}"
-          fi
           echo "config=${CONFIG_NAME} gpus=${GPUS}"
           chmod +x ./.github/scripts/lambda_train_launch.sh ./.github/scripts/lambda_cloud.sh
-          launch_out="${RUNNER_TEMP}/lambda-train-launch.txt"
-          CONFIG_NAME="${CONFIG_NAME}" GPUS="${GPUS}" \
-            ./.github/scripts/lambda_train_launch.sh | tee "${launch_out}"
-          models_s3="$(awk -F= '$1 == "models_s3" { print $2 }' "${launch_out}" | tail -n 1)"
-          gpus="$(awk -F= '$1 == "gpus" { print $2 }' "${launch_out}" | tail -n 1)"
-          [[ -n "${models_s3}" && -n "${gpus}" ]] || {
-            echo "error: launch did not print models_s3 and gpus" >&2
-            exit 1
-          }
-          {
-            echo "models_s3=${models_s3}"
-            echo "gpus=${gpus}"
-          } >> "$GITHUB_OUTPUT"
+          ./.github/scripts/lambda_train_launch.sh
 
   notify-slack-on-failure:
     needs: train

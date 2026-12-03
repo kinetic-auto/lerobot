@@ -80,4 +80,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-c
     && apt-get autoremove -y \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# The training process must be uid 1000. A root process creates mode-600
+# checkpoint files that the host ubuntu user cannot publish.
+RUN mkdir -p /lerobot/.train_home \
+    && chown -R lerobot:lerobot /lerobot
+ENV HOME=/lerobot/.train_home \
+    USER=lerobot \
+    LOGNAME=lerobot \
+    HF_HOME=/lerobot/.train_home/huggingface \
+    HF_LEROBOT_HOME=/lerobot/.train_home/huggingface/lerobot \
+    TORCH_HOME=/lerobot/.train_home/torch \
+    TORCHINDUCTOR_CACHE_DIR=/lerobot/.train_home/torchinductor
+USER lerobot
+
 CMD ["bash"]

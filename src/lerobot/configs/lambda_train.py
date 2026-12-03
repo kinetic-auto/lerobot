@@ -43,7 +43,7 @@ from lerobot.transforms import ImageTransformsConfig
 
 _TOP_LEVEL = frozenset({"model", "dataset", "training"})
 _MODEL_FIELDS = frozenset({"backbone", "policy"})
-_DATASET_FIELDS = frozenset({"s3", "root", "image_transforms", "split_ratio"})
+_DATASET_FIELDS = frozenset({"s3", "root", "image_transforms", "split_ratio", "exclude_features"})
 _DATASET_S3 = re.compile(
     r"^s3://kinetic-robotics-learning/datasets/lerobotv3/"
     r"(?P<hw>[^/]+)/(?P<task>[^/]+)/(?P<env>[^/]+)/(?P<ref>[^/]+)/?$"
@@ -274,7 +274,23 @@ def _parse_dataset(raw: dict[str, Any]) -> DatasetConfig:
         root=str(raw["root"]),
         image_transforms=image_transforms,
         split_ratio=split_ratio,
+        exclude_features=_parse_exclude_features(raw.get("exclude_features")),
     )
+
+
+def _parse_exclude_features(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"dataset.exclude_features must be a list of strings, got {value!r}.")
+    if len(value) != len(set(value)):
+        raise ValueError("dataset.exclude_features must not contain duplicates.")
+    invalid = [item for item in value if not item.startswith("observation.")]
+    if invalid:
+        raise ValueError(
+            f"dataset.exclude_features entries must start with 'observation.', got {invalid}."
+        )
+    return list(value)
 
 
 def _parse_accelerator(raw: Any) -> AcceleratorConfig:

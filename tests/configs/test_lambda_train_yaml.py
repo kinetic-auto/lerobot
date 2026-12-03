@@ -66,6 +66,7 @@ def test_example_yaml_maps_setup_script_args(tmp_path: Path):
     assert cfg.dataset.image_transforms.enable is True
     assert cfg.dataset.image_transforms.max_num_transforms == 3
     assert cfg.dataset.split_ratio == [0.9, 0.0, 0.1]
+    assert cfg.dataset.exclude_features == ["observation.images.realsense_depth"]
     assert cfg.job_name is None
     assert cfg.batch_size == 8
     assert cfg.steps == 100_000

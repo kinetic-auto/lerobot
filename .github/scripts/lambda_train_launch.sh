@@ -7,7 +7,7 @@
 #   CONFIG_NAME   filename under .github/train/ (no directories)
 #   GPUS          1, 2, or 4
 #   GIT_REF       branch, tag, or SHA the user asked to check out
-#   SLACK_BOT_TOKEN  optional. The channel is hardcoded below. The parent is posted here.
+#   SLACK_BOT_TOKEN  required. The channel is hardcoded in lambda_train_runner.py.
 
 set -euo pipefail
 
@@ -15,7 +15,7 @@ AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-west-1}"
 SLACK_CHANNEL="C0CLNAGR3H8"
 SSH_USER="ubuntu"
 SSH_KEY_NAME="supertower"
-SSH_WAIT_SECONDS=600
+SSH_WAIT_SECONDS=1200
 
 THREAD_TS=""
 SETUP_TS=""
@@ -26,11 +26,12 @@ set_status() {
     local detail="$2"
     local out new
     [[ -n "${THREAD_TS}" ]] || return 0
-    out="$(uv run --project "${REPO}" --locked python -m lerobot.scripts.slack_alert set-status \
+    out="$(uv run --no-project "${RUNNER}" set-status \
         --thread-ts "${THREAD_TS}" \
         --status-ts "${SETUP_TS}" \
         --status "${status}" \
-        --detail "${detail}" || true)"
+        --detail "${detail}" \
+        --resolved-ref "${RESOLVED_REF:-}" || true)"
     new="$(printf '%s\n' "${out}" | awk -F= '$1 == "setup_ts" { print $2 }' | tail -n 1)"
     [[ -n "${new}" ]] && SETUP_TS="${new}"
 }
@@ -48,7 +49,9 @@ log() {
     echo "[lambda_train_launch] $*"
 }
 
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+RUNNER="${REPO}/.github/scripts/lambda_train_runner.py"
 CONFIG_NAME="${CONFIG_NAME:-}"
 GPUS="${GPUS:-}"
 [[ "${CONFIG_NAME}" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || die "config must be a yaml filename under .github/train/, got '${CONFIG_NAME}'"
@@ -61,66 +64,21 @@ key="${HOME}/.ssh/id_ed25519"
 [[ -f "${key}" ]] || die "ssh key not found: ${key}"
 command -v uv >/dev/null || die "uv is not installed on this runner"
 [[ -n "${SLACK_BOT_TOKEN:-}" ]] || die "SLACK_BOT_TOKEN is not set"
-[[ -n "${SLACK_CHANNEL}" ]] || die "SLACK_CHANNEL is not set"
+[[ -f "${RUNNER}" ]] || die "runner script not found: ${RUNNER}"
 
-log "parsing ${CONFIG_PATH}"
-uv sync --locked --extra dataset
-parsed="$(uv run --locked --extra dataset python - "${CONFIG_PATH}" <<'PY'
-import shlex
-import sys
-from datetime import datetime, timezone
-
-from lerobot.configs.lambda_train import load_lambda_train_spec, models_s3_uri, run_name, run_stamp
-
-spec = load_lambda_train_spec(sys.argv[1])
-name = run_name(sys.argv[1])
-stamp = run_stamp(datetime.now(timezone.utc))
-fields = {
-    "DATASET_S3": spec.dataset_s3,
-    "DATASET_ROOT": spec.cfg.dataset.root or "",
-    "JOB_NAME": name,
-    "POLICY_TYPE": spec.cfg.policy.type if spec.cfg.policy is not None else "",
-    "MODELS_S3": models_s3_uri(spec, stamp, name),
-    "RUN_STAMP": stamp,
-}
-for name, value in fields.items():
-    print(f"{name}={shlex.quote(value)}")
-PY
-)"
-eval "${parsed}"
-[[ -n "${DATASET_S3}" && -n "${DATASET_ROOT}" && -n "${JOB_NAME}" && -n "${MODELS_S3}" ]] || \
-    die "config did not produce dataset, job, and models paths"
-DATASET_NAME="$(basename "${DATASET_ROOT%/}")"
-GIT_REF="${GIT_REF:-unknown}"
-abbrev="$(git -C "${REPO}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-if [[ "${abbrev}" == "HEAD" ]]; then
-    RESOLVED_REF="$(git -C "${REPO}" rev-parse HEAD)"
-elif [[ -n "${abbrev}" ]]; then
-    RESOLVED_REF="${abbrev}"
-else
-    RESOLVED_REF="unknown"
+log "reading ${CONFIG_PATH}"
+if ! parsed="$(uv run --no-project "${RUNNER}" prepare \
+    --config "${CONFIG_PATH}" \
+    --gpus "${GPUS}" \
+    --git-ref "${GIT_REF:-unknown}" \
+    --repo "${REPO}")"; then
+    die "could not read the train yaml or post the Slack thread"
 fi
+eval "${parsed}"
 export LAMBDA_RESOLVED_REF="${RESOLVED_REF}"
 log "run ${RUN_STAMP}_${JOB_NAME} resolved_ref=${RESOLVED_REF}"
-
-alert_out="$(uv run --project "${REPO}" --locked python -m lerobot.scripts.slack_alert post-inputs \
-    --dataset "${DATASET_S3}" \
-    --git-ref "${GIT_REF}" \
-    --gpus "${GPUS}" \
-    --config "${CONFIG_NAME}" \
-    --run-name "${JOB_NAME}" 2>&1 || true)"
-if printf '%s\n' "${alert_out}" | grep -q '^slack=skipped$'; then
-    die "Slack credentials were rejected; SLACK_BOT_TOKEN or SLACK_CHANNEL is empty"
-fi
-if printf '%s\n' "${alert_out}" | grep -q '^slack_error='; then
-    slack_error="$(printf '%s\n' "${alert_out}" | awk -F= '$1 == "slack_error" { print $2 }' | tail -n 1)"
-    die "Slack post failed: ${slack_error}"
-fi
-THREAD_TS="$(printf '%s\n' "${alert_out}" | awk -F= '$1 == "thread_ts" { print $2 }' | tail -n 1)"
-[[ -n "${THREAD_TS}" ]] || die "Slack post did not return a thread timestamp"
-printf '%s\n' "${alert_out}"
-set_status "running" "resolving a ${GPUS}-GPU instance"
-[[ -n "${SETUP_TS}" ]] || die "Slack setup status was not posted"
+[[ -n "${THREAD_TS}" && -n "${SETUP_TS}" ]] || die "Slack post did not return thread timestamps"
+printf 'thread_ts=%s\n' "${THREAD_TS}"
 
 resolve_out="$(mktemp)"
 launch_out="$(mktemp)"

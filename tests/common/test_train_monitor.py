@@ -133,7 +133,7 @@ def test_inputs_message_links_the_dataset(monkeypatch):
     )
 
     assert text.startswith("WORKFLOW :robot_face:\n")
-    assert "git ref: feat/tensorboard-training" in text
+    assert "ref: feat/tensorboard-training" in text
     assert "gpus: 1" in text
     assert "run name:" not in text
     assert blocks[0]["text"]["text"] == "*WORKFLOW :robot_face:*"
@@ -145,9 +145,11 @@ def test_inputs_message_links_the_dataset(monkeypatch):
     ]
 
 
-def test_branch_ref_shows_the_resolved_sha_and_links_the_key():
+def test_branch_ref_links_value_to_tree_and_key_to_commit():
     sha = "a" * 40
-    _key, value, _value_url, key_url = git_ref_row("feat/tensorboard-training", sha)
+    tree = "https://github.com/kinetic-auto/lerobot/tree/feat/tensorboard-training"
+    commit = f"https://github.com/kinetic-auto/lerobot/commit/{sha}"
+    key, value, value_url, key_url = git_ref_row("feat/tensorboard-training", sha)
     text, blocks = build_inputs_message(
         dataset="s3://bucket/datasets/set/",
         git_ref="feat/tensorboard-training",
@@ -156,17 +158,22 @@ def test_branch_ref_shows_the_resolved_sha_and_links_the_key():
         git_sha=sha,
     )
 
-    assert value == f"feat/tensorboard-training\n{sha}"
-    assert key_url == f"https://github.com/kinetic-auto/lerobot/commit/{sha}"
-    assert f"git ref: feat/tensorboard-training\n{sha}" in text
+    assert key == "ref"
+    assert value == "feat/tensorboard-training"
+    assert value_url == tree
+    assert key_url == commit
+    assert "ref: feat/tensorboard-training" in text
+    assert sha not in text
     assert "run name:" not in text
-    assert _link_urls(blocks)[1] == key_url
+    assert _link_urls(blocks)[1:] == [commit, tree]
 
 
 def test_sha_ref_links_the_key_to_that_commit():
     sha = "b" * 40
-    _key, value, _value_url, key_url = git_ref_row(sha)
+    key, value, value_url, key_url = git_ref_row(sha)
+    assert key == "ref"
     assert value == sha
+    assert value_url == ""
     assert key_url == f"https://github.com/kinetic-auto/lerobot/commit/{sha}"
 
 
@@ -265,7 +272,7 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     assert "thread_ts" not in parent
     assert parent["text"].startswith("WORKFLOW :robot_face:\n")
     assert "dataset: user/dataset" in parent["text"]
-    assert "git ref: feat/tensorboard-training" in parent["text"]
+    assert "ref: feat/tensorboard-training" in parent["text"]
     assert "gpus: 1" in parent["text"]
     assert "config: n/a" in parent["text"]
     assert "run name:" not in parent["text"]

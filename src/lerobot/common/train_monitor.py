@@ -297,27 +297,26 @@ def _workflow_heading() -> tuple[str, str]:
 
 
 def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
-    """Parent-table row. A branch value also shows the commit it resolved to.
+    """Parent-table ``ref`` row.
 
-    The key links to that commit. A full SHA input links to itself. With no
-    commit, a branch name links to the branch on GitHub.
+    A branch value is the branch name only and links to the branch on GitHub.
+    The key links to the resolved commit when known. A full SHA input shows
+    that commit; the key links to it.
     """
     ref = git_ref.strip()
     sha = git_sha.strip().lower()
     if _FULL_SHA.fullmatch(ref.lower()):
         sha = sha or ref.lower()
         value = sha
-    elif sha:
-        value = f"{ref}\n{sha}"
-    else:
-        value = ref
-    if _FULL_SHA.fullmatch(sha):
-        url = f"{_GITHUB_REPO}/commit/{sha}"
+        value_url = ""
     elif ref:
-        url = f"{_GITHUB_REPO}/tree/{quote(ref, safe='/')}"
+        value = ref
+        value_url = f"{_GITHUB_REPO}/tree/{quote(ref, safe='/')}"
     else:
-        url = ""
-    return ("git ref", value, "", url)
+        value = ""
+        value_url = ""
+    key_url = f"{_GITHUB_REPO}/commit/{sha}" if _FULL_SHA.fullmatch(sha) else ""
+    return ("ref", value, value_url, key_url)
 
 
 def build_inputs_message(
@@ -330,9 +329,10 @@ def build_inputs_message(
 ) -> tuple[str, list[dict[str, Any]]]:
     """Parent message: title plus the inputs that selected this run.
 
-    ``dataset`` is linked when it is an ``s3://`` URI. The ``git ref`` key links
-    to the resolved commit. ``WORKFLOW`` links to the Actions job when
-    ``LAMBDA_WORKFLOW_URL`` is set.
+    ``dataset`` is linked when it is an ``s3://`` URI. A branch ``ref`` value
+    links to the branch on GitHub; the key links to the resolved commit when
+    known. ``WORKFLOW`` links to the Actions job when ``LAMBDA_WORKFLOW_URL``
+    is set.
     """
     plain, heading = _workflow_heading()
     fields: list[MonitorRow] = [
@@ -396,9 +396,9 @@ def build_parent_message(cfg: TrainPipelineConfig) -> tuple[str, list[dict[str, 
     """Inputs table for a train process that posts its own parent.
 
     A Lambda run posts this on the instance before training starts. The
-    dataset is the local root or repo id. The git ref is ``LAMBDA_GIT_REF``
-    plus ``LAMBDA_GIT_SHA`` when the input was a branch. GPU count and config
-    name come from ``LAMBDA_GPUS`` and ``LAMBDA_CONFIG_NAME``.
+    dataset is the local root or repo id. The ref is ``LAMBDA_GIT_REF``; the
+    key links to ``LAMBDA_GIT_SHA`` when that is a full commit. GPU count and
+    config name come from ``LAMBDA_GPUS`` and ``LAMBDA_CONFIG_NAME``.
     """
     dataset = str(cfg.dataset.root) if cfg.dataset.root else str(cfg.dataset.repo_id)
     git_ref = os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown"

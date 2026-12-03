@@ -346,7 +346,6 @@ def _launch_training(config_path: str, gpus: str) -> None:
         "launch",
         "--multi_gpu",
         f"--num_processes={count}",
-        sys.executable,
         "-m",
         "lerobot.configs.lambda_train",
         config_path,

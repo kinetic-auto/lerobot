@@ -21,6 +21,7 @@ import subprocess
 from pathlib import Path
 
 _SCRIPT = Path(__file__).resolve().parents[2] / ".github" / "scripts" / "detach_lambda_train.sh"
+_SESSION = Path(__file__).resolve().parents[2] / ".github" / "scripts" / "session_name.sh"
 _SECRET = "super-secret-api-key"
 
 
@@ -46,6 +47,7 @@ def _checkout(root: Path) -> Path:
     scripts = repo / ".github" / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy(_SCRIPT, scripts / "detach_lambda_train.sh")
+    shutil.copy(_SESSION, scripts / "session_name.sh")
     (scripts / "lambda_train.sh").write_text("#!/bin/bash\nexit 0\n")
     (scripts / "lambda_cloud.sh").write_text("#!/bin/bash\nexit 0\n")
     package = repo / "src" / "pkg"
@@ -91,9 +93,10 @@ def test_detach_copies_the_job_and_starts_tmux_without_the_runner_id(tmp_path: P
     )
 
     assert completed.returncode == 0, completed.stderr
-    job = jobs / "99"
+    job = jobs / "lerobot-example-99"
     assert (job / ".github" / "scripts" / "lambda_train.sh").is_file()
     assert (job / ".github" / "scripts" / "lambda_cloud.sh").is_file()
+    assert (job / ".github" / "scripts" / "session_name.sh").is_file()
     assert (job / "src" / "pkg" / "mod.py").read_text() == "x = 1\n"
     assert (job / ".github" / "train" / "example.yaml").is_file()
     copied = "\n".join(path.read_text(errors="ignore") for path in job.rglob("*") if path.is_file())
@@ -103,10 +106,11 @@ def test_detach_copies_the_job_and_starts_tmux_without_the_runner_id(tmp_path: P
     args = [item.decode() for item in argv if item]
     assert args[:4] == ["-S", str(socket), "new-session", "-d"]
     assert "-s" in args
-    assert args[args.index("-s") + 1] == "lerobot-99"
+    assert args[args.index("-s") + 1] == "lerobot-example-99"
     assert "-c" in args
     assert args[args.index("-c") + 1] == str(job)
-    assert "LAMBDA_TMUX_CMD=tmux -S " + str(socket) + " attach -t lerobot-99" in args
+    assert "LAMBDA_TMUX_CMD=tmux -S " + str(socket) + " attach -t lerobot-example-99" in args
+    assert "LEROBOT_SESSION_NAME=lerobot-example-99" in args
     assert any(item.startswith("LAMBDA_CLOUD_API_KEY=") for item in args)
     assert not any(item.startswith("RUNNER_TRACKING_ID=") for item in args)
     assert args[-1].startswith("unset RUNNER_TRACKING_ID;")
@@ -116,4 +120,21 @@ def test_detach_copies_the_job_and_starts_tmux_without_the_runner_id(tmp_path: P
     environ = (record / "environ").read_bytes().split(b"\0")
     names = [item.split(b"=", 1)[0].decode() for item in environ if item]
     assert "RUNNER_TRACKING_ID" not in names
-    assert "tmux: tmux -S " + str(socket) + " attach -t lerobot-99" in completed.stdout
+    assert "tmux: tmux -S " + str(socket) + " attach -t lerobot-example-99" in completed.stdout
+
+
+def test_session_name_uses_the_yaml_and_the_github_run_id():
+    completed = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; CONFIG_NAME=quick-example.yaml GITHUB_RUN_ID=47217737859 lerobot_session_name',
+            "_",
+            str(_SESSION),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "lerobot-quick-example-47217737859"

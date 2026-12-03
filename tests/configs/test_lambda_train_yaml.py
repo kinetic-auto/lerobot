@@ -29,6 +29,7 @@ import pytest
 import yaml
 
 from lerobot.configs.lambda_train import (
+    _launch_training,
     _publish,
     checkpoint_s3_uri,
     finish_checkpoint_uploads,
@@ -201,6 +202,29 @@ def test_rejects_unknown_or_missing_sections(tmp_path: Path, mutate, match: str)
     path.write_text(yaml.safe_dump(document))
     with pytest.raises(ValueError, match=match):
         load_lambda_train_spec(path)
+
+
+def test_multi_gpu_launch_uses_the_module_not_the_interpreter(monkeypatch):
+    commands: list[list[str]] = []
+
+    def fake_run(cmd, check=False):
+        commands.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("lerobot.configs.lambda_train.subprocess.run", fake_run)
+    _launch_training("/config/train.yaml", "2")
+
+    assert commands == [
+        [
+            "accelerate",
+            "launch",
+            "--multi_gpu",
+            "--num_processes=2",
+            "-m",
+            "lerobot.configs.lambda_train",
+            "/config/train.yaml",
+        ]
+    ]
 
 
 def test_checkpoint_s3_uri_uses_the_step_name():

@@ -99,6 +99,8 @@ if [[ "${1:-}" == "--on-instance" ]]; then
 fi
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=session_name.sh
+source "$(dirname "${BASH_SOURCE[0]}")/session_name.sh"
 CLOUD="${REPO}/.github/scripts/lambda_cloud.sh"
 CONFIG_NAME="${CONFIG_NAME:-}"
 CONFIG_PATH="${CONFIG_PATH:-}"
@@ -129,7 +131,8 @@ SSH_OPTS=(
     -o ServerAliveCountMax=240
 )
 
-log "launching ${INSTANCE_TYPE} in ${REGION}"
+LEROBOT_SESSION_NAME="${LEROBOT_SESSION_NAME:-$(lerobot_session_name)}"
+log "launching ${INSTANCE_TYPE} in ${REGION} as ${LEROBOT_SESSION_NAME}"
 launch_out="$(mktemp)"
 trap 'rm -f "${launch_out}"' EXIT
 "${CLOUD}" launch \
@@ -137,7 +140,7 @@ trap 'rm -f "${launch_out}"' EXIT
     --instance-type "${INSTANCE_TYPE}" \
     --region "${REGION}" \
     --ssh-key-name "${SSH_KEY_NAME}" \
-    --name lerobot-train | tee "${launch_out}"
+    --name "${LEROBOT_SESSION_NAME}" | tee "${launch_out}"
 instance_id="$(awk -F= '$1 == "instance_id" { print $2 }' "${launch_out}" | tail -n 1)"
 ip="$(awk -F= '$1 == "ip" { print $2 }' "${launch_out}" | tail -n 1)"
 [[ -n "${instance_id}" && -n "${ip}" ]] || die "launch did not print instance_id and ip"

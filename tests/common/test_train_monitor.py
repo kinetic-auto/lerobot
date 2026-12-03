@@ -18,9 +18,13 @@ from unittest.mock import MagicMock
 
 from lerobot.common.train_monitor import (
     TrainMonitor,
+    build_inputs_message,
     build_kv_message,
     build_monitor_message,
+    build_setup_status_message,
+    build_status_message,
     metadata_rows,
+    resolved_git_ref,
 )
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
@@ -79,8 +83,9 @@ def test_monitor_line_is_status_progress_and_elapsed():
 
 
 def test_metadata_rows_include_run_fields(tmp_path, monkeypatch):
-    monkeypatch.setattr("lerobot.common.train_monitor.git_sha", lambda: "abc1234")
     monkeypatch.setattr("lerobot.common.train_monitor.host_name", lambda: "train-box")
+    for name in ("LAMBDA_REGION", "LAMBDA_GPUS", "LAMBDA_GPU_MODEL", "LAMBDA_RESOLVED_REF"):
+        monkeypatch.delenv(name, raising=False)
     rows = dict(metadata_rows(_config(tmp_path)))
 
     assert rows["dataset"] == "user/dataset"
@@ -91,21 +96,95 @@ def test_metadata_rows_include_run_fields(tmp_path, monkeypatch):
     assert rows["tensorboard"] == "model_zoo/dataset/custom-job/tensorboard"
     assert rows["s3"] == "s3://lerobot-train-outputs/model_zoo/dataset/custom-job/"
     assert rows["hostname"] == "train-box"
-    assert rows["git_sha"] == "abc1234"
+    assert "sha" not in rows
+    assert "region" not in rows
     assert "chunk_size" in rows
     assert "backbone" in rows
 
 
+def test_inputs_message_links_the_dataset():
+    text, blocks = build_inputs_message(
+        dataset="s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/",
+        git_ref="feat/tensorboard-training",
+        gpus="1",
+        config="act-chunk100.yaml",
+        run_name="act-chunk100",
+    )
+
+    assert text.startswith(":robot_face: Training act-chunk100\n")
+    assert "git ref: feat/tensorboard-training" in text
+    assert "gpus: 1" in text
+    assert blocks[0]["text"]["text"] == "*:robot_face: Training act-chunk100*"
+    assert blocks[1]["type"] == "table"
+    assert _link_urls(blocks) == [
+        "https://s3.console.aws.amazon.com/s3/buckets/kinetic-robotics-learning"
+        "?region=us-west-1&prefix=datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/"
+    ]
+
+
+def test_status_message_is_status_and_detail():
+    text, blocks = build_status_message("running", "0%")
+
+    assert text == ":bar_chart: running  |  0%"
+    assert blocks[0]["text"]["text"] == "*:bar_chart: running  |  0%*"
+
+
+def test_resolved_git_ref_uses_the_branch_name(monkeypatch):
+    def fake_git(cmd, **_kwargs):
+        assert cmd == ["git", "rev-parse", "--abbrev-ref", "HEAD"]
+        return "feat/tensorboard-training\n"
+
+    monkeypatch.setattr("lerobot.common.train_monitor.subprocess.check_output", fake_git)
+    assert resolved_git_ref() == "feat/tensorboard-training"
+
+
+def test_resolved_git_ref_uses_the_full_sha_when_detached(monkeypatch):
+    full = "a" * 40
+
+    def fake_git(cmd, **_kwargs):
+        if "--abbrev-ref" in cmd:
+            return "HEAD\n"
+        assert cmd == ["git", "rev-parse", "HEAD"]
+        return full + "\n"
+
+    monkeypatch.setattr("lerobot.common.train_monitor.subprocess.check_output", fake_git)
+    assert resolved_git_ref() == full
+
+
+def test_setup_status_is_separate_from_training_status():
+    text, blocks = build_setup_status_message(
+        "failed",
+        "could not resolve a 1-GPU instance",
+        resolved_ref="a" * 40,
+    )
+
+    assert text == (
+        ":hammer_and_wrench: setup failed  |  " + ("a" * 40) + "  |  could not resolve a 1-GPU instance"
+    )
+    assert blocks == [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"*{text}*"},
+        }
+    ]
+
+
 def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
-    monkeypatch.setattr("lerobot.common.train_monitor.git_sha", lambda: "abc1234")
+    monkeypatch.setattr("lerobot.common.train_monitor.resolved_git_ref", lambda: None)
     monkeypatch.setattr("lerobot.common.train_monitor.host_name", lambda: "train-box")
+    monkeypatch.setenv("LAMBDA_GIT_REF", "feat/tensorboard-training")
+    monkeypatch.delenv("LAMBDA_RESOLVED_REF", raising=False)
+    for name in ("LAMBDA_GPUS", "LAMBDA_CONFIG_NAME"):
+        monkeypatch.delenv(name, raising=False)
     cfg = _config(tmp_path)
     client = MagicMock()
     client.chat_postMessage.side_effect = [
         {"ts": "1710000000.000100", "channel": "C1"},
+        {"ts": "1710000000.000150", "channel": "C1"},
         {"ts": "1710000000.000110", "channel": "C1"},
         {"ts": "1710000000.000120", "channel": "C1"},
         {"ts": "1710000000.000130", "channel": "C1"},
+        {"ts": "1710000000.000140", "channel": "C1"},
         {"ts": "1710000000.000200", "channel": "C1"},
     ]
     monitor = TrainMonitor(cfg, client=client, writer=MagicMock())
@@ -116,38 +195,88 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     parent = posts[0].kwargs
     assert parent["channel"] == "C1"
     assert "thread_ts" not in parent
-    assert parent["text"] == ":robot_face: Training custom-job"
-    assert parent["blocks"] == [
-        {"type": "section", "text": {"type": "mrkdwn", "text": "*:robot_face: Training custom-job*"}}
-    ]
-    assert sum(block["type"] == "table" for block in parent["blocks"]) == 0
-    headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[1:4]]
+    assert parent["text"].startswith(":robot_face: Training custom-job\n")
+    assert "dataset: user/dataset" in parent["text"]
+    assert "git ref: feat/tensorboard-training" in parent["text"]
+    assert "gpus: 1" in parent["text"]
+    assert "config: n/a" in parent["text"]
+    assert "run name: custom-job" in parent["text"]
+    assert parent["blocks"][0]["text"]["text"] == "*:robot_face: Training custom-job*"
+    assert parent["blocks"][1]["type"] == "table"
+    setup_reply = posts[1].kwargs
+    assert setup_reply["thread_ts"] == "1710000000.000100"
+    assert setup_reply["text"] == ":hammer_and_wrench: setup passed  |  training started"
+    headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[2:6]]
     assert headings == [
         "*:brain: Model*",
         "*:file_folder: Data*",
         "*:gear: Training*",
+        "*:computer: Host*",
     ]
-    for post in posts[1:4]:
+    for post in posts[2:6]:
         assert post.kwargs["thread_ts"] == "1710000000.000100"
         assert post.kwargs["blocks"][1]["type"] == "table"
-    training = posts[3].kwargs
-    assert "dataset: user/dataset" in posts[2].kwargs["text"]
+    training = posts[4].kwargs
+    assert "hostname" not in training["text"]
+    assert "dataset: user/dataset" in posts[3].kwargs["text"]
+    assert "hostname: train-box" in posts[5].kwargs["text"]
+    assert "sha:" not in posts[5].kwargs["text"]
+    monitor_reply = posts[6].kwargs
+    assert monitor_reply["thread_ts"] == "1710000000.000100"
+    assert monitor_reply["text"].startswith(":bar_chart: running  |  0%  |  ")
+    assert [block["type"] for block in monitor_reply["blocks"]] == ["section"]
     s3_links = [url for url in _link_urls(training["blocks"]) if "s3.console.aws.amazon.com" in url]
     assert s3_links == [
         "https://s3.console.aws.amazon.com/s3/buckets/lerobot-train-outputs"
         "?region=us-west-1&prefix=model_zoo/dataset/custom-job/"
     ]
-    monitor_reply = posts[4].kwargs
-    assert monitor_reply["thread_ts"] == "1710000000.000100"
-    assert monitor_reply["text"].startswith(":bar_chart: running  |  0%  |  ")
-    assert [block["type"] for block in monitor_reply["blocks"]] == ["section"]
-    assert "loss" not in monitor_reply["text"]
     saved = load_json(cfg.output_dir / "monitor" / "slack_thread.json")
     assert saved == {
         "thread_ts": "1710000000.000100",
         "channel": "C1",
+        "setup_ts": "1710000000.000150",
         "progress_ts": "1710000000.000200",
     }
+
+
+def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, monkeypatch):
+    monkeypatch.setattr("lerobot.common.train_monitor.resolved_git_ref", lambda: None)
+    monkeypatch.delenv("LAMBDA_RESOLVED_REF", raising=False)
+    monkeypatch.setenv("SLACK_THREAD_TS", "1710000000.000100")
+    monkeypatch.setenv("SLACK_SETUP_TS", "1710000000.000150")
+    monkeypatch.setattr("lerobot.common.train_monitor.host_name", lambda: "train-box")
+    cfg = _config(tmp_path)
+    client = MagicMock()
+    client.chat_postMessage.side_effect = [
+        {"ts": "1710000000.000110", "channel": "C1"},
+        {"ts": "1710000000.000120", "channel": "C1"},
+        {"ts": "1710000000.000130", "channel": "C1"},
+        {"ts": "1710000000.000140", "channel": "C1"},
+        {"ts": "1710000000.000200", "channel": "C1"},
+    ]
+    client.chat_update.return_value = {"ok": True, "ts": "1710000000.000150", "channel": "C1"}
+    monitor = TrainMonitor(cfg, client=client, writer=MagicMock())
+
+    monitor.start(0)
+
+    posts = client.chat_postMessage.call_args_list
+    assert len(posts) == 5
+    headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[:4]]
+    assert headings == [
+        "*:brain: Model*",
+        "*:file_folder: Data*",
+        "*:gear: Training*",
+        "*:computer: Host*",
+    ]
+    assert posts[4].kwargs["text"].startswith(":bar_chart: running  |  0%  |  ")
+    setup = client.chat_update.call_args.kwargs
+    assert setup["ts"] == "1710000000.000150"
+    assert setup["text"] == ":hammer_and_wrench: setup passed  |  training started"
+    assert all(block["type"] != "image" for block in setup["blocks"])
+    saved = load_json(cfg.output_dir / "monitor" / "slack_thread.json")
+    assert saved["thread_ts"] == "1710000000.000100"
+    assert saved["setup_ts"] == "1710000000.000150"
+    assert saved["progress_ts"] == "1710000000.000200"
 
 
 def test_resume_updates_the_existing_reply(tmp_path):
@@ -273,9 +402,11 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     client = MagicMock()
     client.chat_postMessage.side_effect = [
         {"ts": "1710000000.000100", "channel": "C1"},
+        {"ts": "1710000000.000150", "channel": "C1"},
         {"ts": "1710000000.000110", "channel": "C1"},
         {"ts": "1710000000.000120", "channel": "C1"},
         {"ts": "1710000000.000130", "channel": "C1"},
+        {"ts": "1710000000.000140", "channel": "C1"},
         {"ts": "1710000000.000200", "channel": "C1"},
     ]
     client.files_upload_v2.side_effect = [
@@ -289,15 +420,17 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     monitor.start(0)
 
     posts = client.chat_postMessage.call_args_list
-    assert len(posts) == 5
+    assert len(posts) == 7
     assert "thread_ts" not in posts[0].kwargs
-    assert posts[4].kwargs["thread_ts"] == "1710000000.000100"
+    assert posts[1].kwargs["text"].startswith(":hammer_and_wrench: setup passed")
+    assert posts[6].kwargs["text"].startswith(":bar_chart: running")
+    assert posts[6].kwargs["thread_ts"] == "1710000000.000100"
 
     monitor.log_scalars({"loss": 0.9}, step=1)
     assert client.chat_update.call_count == 0
 
     monitor.log_scalars({"eval_loss": 0.8}, step=2, mode="eval")
-    assert client.chat_postMessage.call_count == 5
+    assert client.chat_postMessage.call_count == 7
     first = client.chat_update.call_args.kwargs
     assert first["ts"] == "1710000000.000200"
     assert first["channel"] == "C1"
@@ -322,7 +455,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     client.files_delete.assert_called_once_with(file="F1")
 
     monitor.finish(3)
-    assert client.chat_postMessage.call_count == 5
+    assert client.chat_postMessage.call_count == 7
     finished = client.chat_update.call_args.kwargs
     assert finished["ts"] == "1710000000.000200"
     assert finished["text"].startswith(":bar_chart: finished  |  0%  |  ")

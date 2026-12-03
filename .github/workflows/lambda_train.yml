@@ -1,31 +1,38 @@
-# Training setup. Does not launch an instance or start training.
+# Train on one Lambda GPU box and publish the run.
 #
-# Checkout `ref` (branch name = that branch's HEAD, full SHA = that commit),
-# validate the S3 dataset with lerobot-dataset-valid, then resolve one explicit
-# GPU count against live Lambda capacity.
-#
-# Push ignores the dispatch inputs and uses the PUSH SHORT-CIRCUIT literals
-# below. Edit those three values between commits to probe a branch checkout
-# or a detached SHA.
+# Supertower checks out the dispatch ref, parses a yaml filename under
+# .github/train/, and resolves the GPU count. The instance syncs that yaml's
+# dataset, validates it, trains, publishes to the matching models prefix, and
+# is terminated. Dispatch chooses the filename and 1, 2, or 4 GPUs.
+# The published run is <YYMMDD-HHMMSS>_<yaml filename>, without the
+# directory or extension. Supertower posts the Slack
+# parent, with the dataset, git ref, and GPU count, before it launches a box.
 #
 # Requires repository secrets:
 #   gh secret set LAMBDA_CLOUD_API_KEY --repo kinetic-auto/lerobot
 #   gh secret set AWS_ACCESS_KEY_ID --repo kinetic-auto/lerobot
 #   gh secret set AWS_SECRET_ACCESS_KEY --repo kinetic-auto/lerobot
+#   gh secret set SLACK_BOT_TOKEN --repo kinetic-auto/lerobot
+# The Slack channel is C0CLNAGR3H8. It is not a secret.
+# SLACK_BOT_TOKEN and SLACK_CHANNEL are job environment for every train step.
+# notify-slack-on-failure posts when the train job fails before or instead of
+# the setup reply, including a missing token or a checkout error.
 
 name: Lambda train
 
 on:
-  push:
-    branches:
-      - feat/tensorboard-training
-      - test/lambda-setup-ref
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch name (HEAD) or full commit SHA to check out
+        description: Branch name or full SHA to check out
         type: string
         required: true
+        default: feat/tensorboard-training
+      config:
+        description: YAML filename under .github/train/
+        type: string
+        required: true
+        default: act-chunk100.yaml
       gpus:
         description: GPU count. Resolves the cheapest available gpu_Nx_* pair.
         type: choice
@@ -35,12 +42,8 @@ on:
           - "1"
           - "2"
           - "4"
-      dataset:
-        description: s3:// dataset URI (folder that contains meta/info.json)
-        type: string
-        required: true
 
-# Queue setup runs. A later push must not cancel one that is already syncing a dataset.
+# A second push waits. It does not cancel a run that already launched a box.
 concurrency:
   group: lambda-train-setup
   cancel-in-progress: false
@@ -49,127 +52,147 @@ permissions:
   contents: read
 
 jobs:
-  setup:
-    name: Setup
+  train:
+    name: Train and publish
     runs-on: [self-hosted, X64, supertower]
-    timeout-minutes: 180
+    timeout-minutes: 1440
+    env:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_CHANNEL: C0CLNAGR3H8
     outputs:
       ref: ${{ steps.sha.outputs.sha }}
-      gpus: ${{ steps.resolve.outputs.gpus }}
-      instance_type: ${{ steps.resolve.outputs.instance_type }}
-      region: ${{ steps.resolve.outputs.region }}
-      dataset: ${{ steps.validate.outputs.dataset }}
-      dataset_name: ${{ steps.validate.outputs.dataset_name }}
+      models_s3: ${{ steps.launch.outputs.models_s3 }}
+      gpus: ${{ steps.launch.outputs.gpus }}
     steps:
+      - name: Check Slack token
+        run: |
+          set -euo pipefail
+          if [[ -z "${SLACK_BOT_TOKEN}" ]]; then
+            echo "error: SLACK_BOT_TOKEN secret is empty" >&2
+            exit 1
+          fi
+          if [[ -z "${SLACK_CHANNEL}" ]]; then
+            echo "error: SLACK_CHANNEL is empty" >&2
+            exit 1
+          fi
+          response="$(curl -sS -X POST https://slack.com/api/auth.test \
+            -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
+            -H "Content-type: application/json; charset=utf-8")"
+          python3 -c 'import json,sys; data=json.loads(sys.stdin.read());
+ok = bool(data.get("ok")); err = data.get("error") or "auth.test failed";
+print("slack_auth=ok" if ok else "slack_auth=" + err);
+raise SystemExit(0 if ok else 1)' <<<"${response}"
+
       - name: Checkout ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # PUSH SHORT-CIRCUIT ref. Dispatch uses inputs.ref instead.
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'feat/tensorboard-training' }}
           fetch-depth: 1
           persist-credentials: false
 
       - name: Show checkout
+        id: sha
         run: |
           set -euo pipefail
           abbrev="$(git rev-parse --abbrev-ref HEAD)"
+          sha="$(git rev-parse HEAD)"
           echo "abbrev-ref=${abbrev}"
-          echo "HEAD=$(git rev-parse HEAD)"
+          echo "HEAD=${sha}"
           if [[ "${abbrev}" == "HEAD" ]]; then
             echo "detached=true"
           else
             echo "detached=false"
           fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
-      - name: Record checked-out SHA
-        id: sha
-        run: |
-          set -euo pipefail
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Validate dataset
-        id: validate
+      - name: Launch, train, publish, terminate
+        id: launch
         env:
+          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-west-1
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_DATASET: ${{ inputs.dataset }}
-          # PUSH SHORT-CIRCUIT dataset.
-          PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v3.2.0/
-        run: |
-          set -euo pipefail
-          if [[ -z "${AWS_ACCESS_KEY_ID}" || -z "${AWS_SECRET_ACCESS_KEY}" ]]; then
-            echo "error: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set" >&2
-            exit 1
-          fi
-          if [[ "${EVENT_NAME}" == "push" ]]; then
-            DATASET="${PUSH_DATASET}"
-          else
-            DATASET="${INPUT_DATASET}"
-          fi
-          if [[ ! "${DATASET}" =~ ^s3://[^/]+/.+ ]]; then
-            echo "error: dataset must be an s3:// URI, got '${DATASET}'" >&2
-            exit 1
-          fi
-          echo "validate dataset=${DATASET}"
-          command -v aws >/dev/null || { echo "error: aws is not installed on this runner" >&2; exit 1; }
-          command -v uv >/dev/null || { echo "error: uv is not installed on this runner" >&2; exit 1; }
-
-          dataset_name="$(basename "${DATASET%/}")"
-          dest="${RUNNER_TEMP}/dataset"
-          rm -rf "${dest}"
-          mkdir -p "${dest}"
-          aws s3 sync "${DATASET}" "${dest}"
-          if [[ ! -f "${dest}/meta/info.json" ]]; then
-            echo "error: sync finished without ${dest}/meta/info.json" >&2
-            exit 1
-          fi
-
-          uv sync --locked --extra dataset
-          uv run lerobot-dataset-valid --dataset-path "${dest}"
-
-          {
-            echo "dataset=${DATASET}"
-            echo "dataset_name=${dataset_name}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Resolve instance
-        id: resolve
-        env:
-          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
-          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CONFIG: ${{ inputs.config }}
           INPUT_GPUS: ${{ inputs.gpus }}
-          # PUSH SHORT-CIRCUIT gpus.
+          GIT_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || 'feat/tensorboard-training' }}
+          # PUSH SHORT-CIRCUIT. Dispatch uses the inputs above.
+          PUSH_CONFIG: act-chunk100.yaml
           PUSH_GPUS: "1"
         run: |
           set -euo pipefail
-          if [[ -z "${LAMBDA_CLOUD_API_KEY}" ]]; then
-            echo "error: repository secret LAMBDA_CLOUD_API_KEY is not set" >&2
-            exit 1
-          fi
           if [[ "${EVENT_NAME}" == "push" ]]; then
+            CONFIG_NAME="${PUSH_CONFIG}"
             GPUS="${PUSH_GPUS}"
           else
+            CONFIG_NAME="${INPUT_CONFIG}"
             GPUS="${INPUT_GPUS}"
           fi
-          echo "resolve gpus=${GPUS}"
-          chmod +x ./.github/scripts/lambda_cloud.sh
-          resolve_out="${RUNNER_TEMP}/lambda-resolve.txt"
-          ./.github/scripts/lambda_cloud.sh resolve \
-            --gpus "${GPUS}" \
-            --instance-type auto | tee "${resolve_out}"
-          instance_type="$(awk -F= '$1 == "instance_type" { print $2 }' "${resolve_out}" | tail -n 1)"
-          region="$(awk -F= '$1 == "region" { print $2 }' "${resolve_out}" | tail -n 1)"
-          gpus="$(awk -F= '$1 == "gpus" { print $2 }' "${resolve_out}" | tail -n 1)"
-          price="$(awk -F= '$1 == "price_cents_per_hour" { print $2 }' "${resolve_out}" | tail -n 1)"
-          if [[ -z "${instance_type}" || -z "${region}" || -z "${gpus}" || -z "${price}" ]]; then
-            echo "error: resolve did not print instance_type, region, gpus, and price" >&2
+          echo "config=${CONFIG_NAME} gpus=${GPUS}"
+          chmod +x ./.github/scripts/lambda_train_launch.sh ./.github/scripts/lambda_cloud.sh
+          launch_out="${RUNNER_TEMP}/lambda-train-launch.txt"
+          CONFIG_NAME="${CONFIG_NAME}" GPUS="${GPUS}" \
+            ./.github/scripts/lambda_train_launch.sh | tee "${launch_out}"
+          models_s3="$(awk -F= '$1 == "models_s3" { print $2 }' "${launch_out}" | tail -n 1)"
+          gpus="$(awk -F= '$1 == "gpus" { print $2 }' "${launch_out}" | tail -n 1)"
+          [[ -n "${models_s3}" && -n "${gpus}" ]] || {
+            echo "error: launch did not print models_s3 and gpus" >&2
             exit 1
-          fi
+          }
           {
-            echo "instance_type=${instance_type}"
-            echo "region=${region}"
+            echo "models_s3=${models_s3}"
             echo "gpus=${gpus}"
-            echo "price_cents_per_hour=${price}"
           } >> "$GITHUB_OUTPUT"
+
+  notify-slack-on-failure:
+    needs: train
+    if: always() && needs.train.result != 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Slack
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL: C0CLNAGR3H8
+        run: |
+          set -euo pipefail
+          if [[ -z "${SLACK_BOT_TOKEN}" || -z "${SLACK_CHANNEL}" ]]; then
+            echo "Slack credentials are missing; the workflow failure was not posted." >&2
+            exit 0
+          fi
+          python3 - << 'PY'
+          import json
+          import os
+          import urllib.request
+
+          run_url = (
+              f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+              f"/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          )
+          text = "\n".join(
+              [
+                  ":x: Lambda train workflow failed",
+                  f"Workflow: {os.environ['GITHUB_WORKFLOW']}",
+                  f"Ref: {os.environ['GITHUB_REF']}",
+                  f"Commit: {os.environ['GITHUB_SHA']}",
+                  f"Run: {run_url}",
+              ]
+          )
+          body = json.dumps(
+              {"channel": os.environ["SLACK_CHANNEL"], "text": text}
+          ).encode()
+          request = urllib.request.Request(
+              "https://slack.com/api/chat.postMessage",
+              data=body,
+              headers={
+                  "Authorization": f"Bearer {os.environ['SLACK_BOT_TOKEN']}",
+                  "Content-Type": "application/json; charset=utf-8",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=15) as response:
+              data = json.loads(response.read().decode())
+          if not data.get("ok"):
+              print(f"slack_error={data.get('error', 'unknown')}")
+              raise SystemExit(0)
+          print("slack_failure_notified=1")
+          PY

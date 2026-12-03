@@ -238,57 +238,10 @@ Container is up. Training is NOT started.
   tmux attach -t train
   docker exec -it lerobot-train bash
 
-Then, inside the container.
-
-Single GPU:
-
-  lerobot-train \\
-    --dataset.root=/data/datasets/${DATASET_NAME} \\
-    --policy.type=act \\
-    --job_name=act-chunk100-aug \\
-    --dataset.image_transforms.enable=true \\
-    --dataset.image_transforms.max_num_transforms=3 \\
-    --policy.chunk_size=100 \\
-    --policy.n_action_steps=100 \\
-    --policy.normalization_mapping='{"ACTION":"MEAN_STD","STATE":"MEAN_STD","VISUAL":"IDENTITY"}' \\
-    --policy.kl_weight=10.0 \\
-    --backbone=resnet18 \\
-    --batch_size=8 \\
-    --steps=100000 \\
-    --save_freq=10000 \\
-    --log_freq=200 \\
-    --dataset.split_ratio='[0.9,0.0,0.1]' \\
-    --accelerator.mixed_precision=bf16 \\
-    --wandb.enable=false \\
-    --monitor.enable=true
-
-Multi-GPU (DDP; set --num_processes to the GPU count):
-
-  accelerate launch --multi_gpu --num_processes=2 \\
-    \$(which lerobot-train) \\
-    --dataset.root=/data/datasets/${DATASET_NAME} \\
-    --policy.type=act \\
-    --job_name=act-chunk100-aug \\
-    --dataset.image_transforms.enable=true \\
-    --dataset.image_transforms.max_num_transforms=3 \\
-    --policy.chunk_size=100 \\
-    --policy.n_action_steps=100 \\
-    --policy.normalization_mapping='{"ACTION":"MEAN_STD","STATE":"MEAN_STD","VISUAL":"IDENTITY"}' \\
-    --policy.kl_weight=10.0 \\
-    --backbone=resnet18 \\
-    --batch_size=8 \\
-    --steps=100000 \\
-    --save_freq=10000 \\
-    --log_freq=200 \\
-    --dataset.split_ratio='[0.9,0.0,0.1]' \\
-    --accelerator.mixed_precision=bf16 \\
-    --wandb.enable=false \\
-    --monitor.enable=true
-
-Runs land in model_zoo/${DATASET_NAME}/<job_name> on the box.
-Train and test loss curves are in that run's tensorboard/ directory.
-  tensorboard --logdir model_zoo/${DATASET_NAME}/<job_name>/tensorboard
-The Slack thread needs SLACK_BOT_TOKEN and SLACK_CHANNEL in the container environment.
+Training is started by the Lambda train GitHub workflow, not from this shell.
+Dispatch it with a filename under .github/train/ and a GPU count of 1, 2, or 4.
+The workflow checks out feat/tensorboard-training, trains on the instance,
+publishes the run, and terminates the box.
 EOF
 }
 

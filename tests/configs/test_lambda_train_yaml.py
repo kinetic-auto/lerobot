@@ -1,0 +1,147 @@
+#!/usr/bin/env python
+
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Parse the grouped Lambda train YAML without loading a dataset or training."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+import yaml
+
+from lerobot.configs.lambda_train import load_lambda_train_spec, models_s3_uri, run_name, run_stamp
+from lerobot.configs.types import NormalizationMode
+
+_STAMP = "261202-140653"
+
+_EXAMPLE = Path(__file__).resolve().parents[2] / ".github" / "train" / "act-chunk100.yaml"
+
+
+def _load_document() -> dict:
+    with _EXAMPLE.open() as handle:
+        document = yaml.safe_load(handle)
+    assert isinstance(document, dict)
+    return document
+
+
+def test_example_yaml_maps_setup_script_args(tmp_path: Path):
+    spec = load_lambda_train_spec(_EXAMPLE)
+    cfg = spec.cfg
+
+    assert spec.dataset_s3 == (
+        "s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/"
+    )
+    assert not hasattr(cfg, "dataset_s3")
+    assert models_s3_uri(spec, _STAMP, run_name(_EXAMPLE)) == (
+        f"s3://kinetic-robotics-learning/models/ur20/door_unlatch/teleop/v3.2.0/act/{_STAMP}_act-chunk100/"
+    )
+
+    assert cfg.policy is not None
+    assert cfg.policy.type == "act"
+    assert cfg.policy.chunk_size == 100
+    assert cfg.policy.n_action_steps == 100
+    assert cfg.policy.kl_weight == 10.0
+    assert cfg.policy.normalization_mapping == {
+        "ACTION": NormalizationMode.MEAN_STD,
+        "STATE": NormalizationMode.MEAN_STD,
+        "VISUAL": NormalizationMode.IDENTITY,
+    }
+    assert cfg.backbone == "resnet18"
+    assert cfg.dataset.root == "/data/datasets/v3.2.0"
+    assert cfg.dataset.image_transforms.enable is True
+    assert cfg.dataset.image_transforms.max_num_transforms == 3
+    assert cfg.dataset.split_ratio == [0.9, 0.0, 0.1]
+    assert cfg.job_name is None
+    assert cfg.batch_size == 8
+    assert cfg.steps == 100_000
+    assert cfg.save_freq == 10_000
+    assert cfg.log_freq == 200
+    assert cfg.accelerator.mixed_precision == "bf16"
+    assert cfg.wandb.enable is False
+    assert cfg.monitor.enable is True
+
+
+def test_validate_keeps_explicit_output_dir(tmp_path: Path):
+    spec = load_lambda_train_spec(_EXAMPLE)
+    output_dir = tmp_path / "run"
+    spec.cfg.output_dir = output_dir
+    spec.cfg.validate()
+    assert spec.cfg.output_dir == output_dir
+    assert spec.cfg.policy is not None
+    assert spec.cfg.policy.vision_backbone == "resnet18"
+    assert spec.cfg.policy.pretrained_backbone_weights == "ResNet18_Weights.IMAGENET1K_V1"
+
+
+def test_dataset_s3_stays_off_the_train_config(tmp_path: Path):
+    document = _load_document()
+    document["dataset"]["s3"] = (
+        "s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.0.0"
+    )
+    path = tmp_path / "other.yaml"
+    path.write_text(yaml.safe_dump(document))
+
+    spec = load_lambda_train_spec(path)
+    assert spec.dataset_s3.endswith("/v3.0.0/")
+    assert not hasattr(spec.cfg, "dataset_s3")
+    assert models_s3_uri(spec, _STAMP, "act-chunk100-aug").endswith(
+        f"/teleop/v3.0.0/act/{_STAMP}_act-chunk100-aug/"
+    )
+
+
+def test_run_stamp_is_pacific_wall_time():
+    # 22:06:53 UTC on 2 Dec 2026 is 14:06:53 Pacific.
+    winter = datetime(2026, 12, 2, 22, 6, 53, tzinfo=timezone.utc)
+    assert run_stamp(winter) == "261202-140653"
+    # 21:06:53 UTC on 2 Jul 2026 is 14:06:53 Pacific.
+    summer = datetime(2026, 7, 2, 21, 6, 53, tzinfo=timezone.utc)
+    assert run_stamp(summer) == "260702-140653"
+
+
+def test_run_stamp_rejects_naive_datetime():
+    with pytest.raises(ValueError, match="timezone-aware"):
+        run_stamp(datetime(2026, 12, 2, 14, 6, 53))
+
+
+def test_run_name_is_the_yaml_filename():
+    assert run_name("/any/dir/act-chunk100-aug.yaml") == "act-chunk100-aug"
+    assert run_name(_EXAMPLE) == "act-chunk100"
+    assert run_name("notes/No Depth!.yaml") == "no-depth"
+    assert run_name("attn0.1.yml") == "attn0.1"
+
+
+def test_run_name_rejects_an_empty_slug():
+    with pytest.raises(ValueError, match="empty"):
+        run_name("///")
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (lambda doc: doc.__setitem__("host", {"gpus": 1}), "Unknown train spec"),
+        (lambda doc: doc["model"].__setitem__("extra", True), "Unknown model"),
+        (lambda doc: doc.pop("dataset"), "missing required section 'dataset'"),
+        (lambda doc: doc["training"].__setitem__("job_name", "act"), "Unknown training"),
+    ],
+)
+def test_rejects_unknown_or_missing_sections(tmp_path: Path, mutate, match: str):
+    document = deepcopy(_load_document())
+    mutate(document)
+    path = tmp_path / "bad.yaml"
+    path.write_text(yaml.safe_dump(document))
+    with pytest.raises(ValueError, match=match):
+        load_lambda_train_spec(path)

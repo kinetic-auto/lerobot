@@ -15,13 +15,15 @@
 # limitations under the License.
 """Slack-thread and TensorBoard monitor for offline training.
 
-The parent Slack message is the run title and is not edited. Model, data, and
-training config are each one thread reply. The monitor reply is one line,
-``icon status  |  progress  |  elapsed``, updated in place at eval, test, and
-finish, and it carries the loss plot. Train and test losses
-are also written as TensorBoard scalars under ``{output_dir}/tensorboard``. The
-event file is written without the tensorboard package. A Slack or TensorBoard
-failure is logged and swallowed so training continues.
+The parent Slack message is the run title plus the user's inputs, and it is not
+edited. The first thread reply is the setup status. Supertower and the instance
+update that reply until training starts, including the error when setup fails.
+Model, data, training, and host config follow it. The last thread reply is the
+training status, ``icon status  |  progress  |  elapsed``, updated in place, and
+it carries the loss plot. Train and test losses are also written as TensorBoard
+scalars under ``{output_dir}/tensorboard``. The event file is written without
+the tensorboard package. A Slack or TensorBoard failure is logged and swallowed
+so training continues.
 """
 
 from __future__ import annotations
@@ -37,15 +39,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from lerobot.utils.io_utils import JsonLike, load_json, write_json
-
 if TYPE_CHECKING:
     from lerobot.configs.train import TrainPipelineConfig
+    from lerobot.utils.io_utils import JsonLike
 
 logger = logging.getLogger(__name__)
 
 SLACK_TOKEN_ENV = "SLACK_BOT_TOKEN"  # nosec B105 - env var name, not a secret
 SLACK_CHANNEL_ENV = "SLACK_CHANNEL"
+SLACK_THREAD_ENV = "SLACK_THREAD_TS"
+SLACK_SETUP_ENV = "SLACK_SETUP_TS"
+# Written when training has started, so a later process crash does not mark setup failed.
+SETUP_SENTINEL_ENV = "LAMBDA_SETUP_SENTINEL"
 THREAD_FILENAME = "slack_thread.json"
 _FILE_READY_ATTEMPTS = 5
 _FILE_READY_DELAY_S = 0.5
@@ -57,6 +62,7 @@ SECTION_ICONS = {
     "model": ":brain:",
     "data": ":file_folder:",
     "training": ":gear:",
+    "host": ":computer:",
     "monitor": ":bar_chart:",
 }
 # Same separator as console visit alerts (``title  |  system  |  location``).
@@ -66,11 +72,27 @@ _LossSeries = list[tuple[int, float]]
 MonitorRow = tuple[str, str] | tuple[str, str, str]
 
 
-def git_sha() -> str | None:
-    """Short HEAD of the working tree, or None when git is unavailable."""
+def resolved_git_ref() -> str | None:
+    """Branch name when HEAD is attached, otherwise the full commit SHA.
+
+    ``git rev-parse --abbrev-ref HEAD`` prints ``HEAD`` in detached mode.
+    A branch checkout returns the branch name. Detached mode returns the
+    raw 40-character SHA from ``git rev-parse HEAD``.
+    """
+    try:
+        abbrev = subprocess.check_output(  # nosec B607 - system git on PATH
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if abbrev and abbrev != "HEAD":
+        return abbrev
     try:
         sha = subprocess.check_output(  # nosec B607 - system git on PATH
-            ["git", "rev-parse", "--short", "HEAD"],
+            ["git", "rev-parse", "HEAD"],
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=2,
@@ -78,6 +100,14 @@ def git_sha() -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return sha or None
+
+
+def setup_resolved_ref() -> str:
+    """Resolved checkout for the setup reply. ``LAMBDA_RESOLVED_REF`` wins."""
+    override = os.environ.get("LAMBDA_RESOLVED_REF", "").strip()
+    if override:
+        return override
+    return resolved_git_ref() or ""
 
 
 def host_name() -> str:
@@ -101,6 +131,9 @@ def published_run_dir(cfg: TrainPipelineConfig) -> Path:
 
 
 def _s3_output_uri(run_dir: Path) -> str:
+    override = os.environ.get("LAMBDA_MODELS_S3", "").strip()
+    if override:
+        return override if override.endswith("/") else f"{override}/"
     return f"s3://{_S3_OUTPUT_BUCKET}/{run_dir.as_posix()}/"
 
 
@@ -171,7 +204,7 @@ def _heading_block(text: str) -> dict[str, Any]:
 
 
 def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
-    """Model, data, and training fields. Keys match ``SECTION_ICONS``."""
+    """Model, data, training, and host fields. Keys match ``SECTION_ICONS``."""
     trainable = cfg.trainable_config
     dataset = str(cfg.dataset.root) if cfg.dataset.root else str(cfg.dataset.repo_id)
     model: dict[str, str] = {
@@ -214,12 +247,22 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
         "output_dir": run_dir.as_posix(),
         "tensorboard": f"{run_dir.as_posix()}/tensorboard",
         "s3": _s3_output_uri(run_dir),
-        "hostname": host_name(),
     }
-    sha = git_sha()
-    if sha:
-        training["git_sha"] = sha
-    return {"model": model, "data": data, "training": training}
+    return {"model": model, "data": data, "training": training, "host": _host_fields()}
+
+
+def _host_fields() -> dict[str, str]:
+    """Machine that is training. Empty discovered values are omitted."""
+    host: dict[str, str] = {"hostname": host_name()}
+    for env_name, label in (
+        ("LAMBDA_REGION", "region"),
+        ("LAMBDA_GPU_MODEL", "gpu_model"),
+        ("LAMBDA_GPUS", "gpus"),
+    ):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            host[label] = value
+    return host
 
 
 def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
@@ -230,8 +273,68 @@ def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
     return rows
 
 
+def build_inputs_message(
+    *,
+    dataset: str,
+    git_ref: str,
+    gpus: str,
+    config: str,
+    run_name: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Parent message: title plus the inputs that selected this run.
+
+    ``dataset`` is linked when it is an ``s3://`` URI.
+    """
+    title = f":robot_face: Training {run_name}"
+    fields = [
+        ("dataset", dataset),
+        ("git ref", git_ref),
+        ("gpus", gpus),
+        ("config", config),
+        ("run name", run_name),
+    ]
+    lines = [title, *[f"{key}: {value}" for key, value in fields]]
+    blocks: list[dict[str, Any]] = [_heading_block(title)]
+    table = _kv_table_block(fields)
+    if table:
+        blocks.append(table)
+    return "\n".join(lines), blocks
+
+
+def build_status_message(status: str, detail: str) -> tuple[str, list[dict[str, Any]]]:
+    """One line: ``:bar_chart: status  |  detail``."""
+    line = _TITLE_SEP.join([f"{SECTION_ICONS['monitor']} {status}", detail])
+    return line, [_heading_block(line)]
+
+
+def build_setup_status_message(
+    status: str,
+    detail: str,
+    *,
+    resolved_ref: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    """First thread reply: ``:hammer_and_wrench: setup status  |  ref  |  detail``.
+
+    ``resolved_ref`` is the branch name, or the full SHA when the checkout is
+    detached. ``status`` is ``running``, ``passed``, or ``failed``. ``detail``
+    is the current step, or the error text when setup fails. This reply is not
+    the training progress line and does not carry the loss plot.
+    """
+    text = detail.strip()
+    if len(text) > 1500:
+        text = text[:1499] + "…"
+    parts = [f":hammer_and_wrench: setup {status}"]
+    ref = resolved_ref.strip()
+    if ref:
+        parts.append(ref)
+    if text:
+        parts.append(text)
+    line = _TITLE_SEP.join(parts)
+    return line, [_heading_block(line)]
+
+
 def build_kv_message(icon_key: str, fields: dict[str, str]) -> tuple[str, list[dict[str, Any]]]:
-    """One headed key/value table for ``model``, ``data``, or ``training``.
+    """One headed key/value table for ``model``, ``data``, ``training``, or ``host``.
 
     An ``s3://`` value becomes the single console link. The monitor reply is
     ``build_monitor_message`` instead of this table.
@@ -246,9 +349,25 @@ def build_kv_message(icon_key: str, fields: dict[str, str]) -> tuple[str, list[d
 
 
 def build_parent_message(cfg: TrainPipelineConfig) -> tuple[str, list[dict[str, Any]]]:
-    """Run title only. Config tables are thread replies."""
-    title = f":robot_face: Training {cfg.job_name}"
-    return title, [_heading_block(title)]
+    """Inputs table for a train process that posts its own parent.
+
+    A Lambda run posts this from supertower before the process starts. The
+    dataset is the local root or repo id. The git ref is the user's input
+    (``LAMBDA_GIT_REF``), not the resolved checkout. GPU count and config name
+    come from ``LAMBDA_GPUS`` and ``LAMBDA_CONFIG_NAME``.
+    """
+    dataset = str(cfg.dataset.root) if cfg.dataset.root else str(cfg.dataset.repo_id)
+    git_ref = os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown"
+    gpus = os.environ.get("LAMBDA_GPUS", "").strip() or "1"
+    config = os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or "n/a"
+    run_name = str(cfg.job_name or "train")
+    return build_inputs_message(
+        dataset=dataset,
+        git_ref=git_ref,
+        gpus=gpus,
+        config=config,
+        run_name=run_name,
+    )
 
 
 def format_progress(step: int, total: int) -> str:
@@ -456,6 +575,7 @@ class TrainMonitor:
         self._slack_unavailable = False
         self._tensorboard_unavailable = False
         self.thread_ts: str | None = None
+        self.setup_ts: str | None = None
         self.progress_ts: str | None = None
         self.channel: str | None = self._configured_channel()
         self.started_at = time.perf_counter()
@@ -468,7 +588,12 @@ class TrainMonitor:
         self._plot_file_id: str | None = None
 
     def start(self, step: int = 0) -> None:
-        """Open TensorBoard, post the title, then one reply per config section."""
+        """Open TensorBoard, mark setup passed, post config, then the training status.
+
+        ``SLACK_THREAD_TS`` means supertower already posted the parent and the
+        setup reply. That reply is marked passed and is not used for the loss
+        plot. The training status is a new last reply.
+        """
         self._open_writer()
         if self.cfg.resume:
             saved = self._read_thread()
@@ -482,7 +607,9 @@ class TrainMonitor:
                 logger.info("Continuing Slack thread %s", self.thread_ts)
                 return
             logger.info("No Slack thread file at %s; posting a new parent message.", self._thread_path)
-        self._post_parent()
+        if not self._attach_env_thread():
+            self._post_parent()
+        self._mark_setup_passed()
         self._post_config_replies()
         self._post_progress(*self._monitor_message(step, status="running"))
 
@@ -537,6 +664,51 @@ class TrainMonitor:
     def _monitor_message(self, step: int, *, status: str) -> tuple[str, list[dict[str, Any]]]:
         elapsed = format_duration(time.perf_counter() - self.started_at)
         return build_monitor_message(status, format_progress(step, self.cfg.steps), elapsed)
+
+    def _attach_env_thread(self) -> bool:
+        thread_ts = os.environ.get(SLACK_THREAD_ENV, "").strip()
+        if not thread_ts:
+            return False
+        self.thread_ts = thread_ts
+        setup_ts = os.environ.get(SLACK_SETUP_ENV, "").strip()
+        if setup_ts:
+            self.setup_ts = setup_ts
+        logger.info("Attaching to Slack thread %s", self.thread_ts)
+        return True
+
+    def _mark_setup_passed(self) -> None:
+        text, blocks = build_setup_status_message(
+            "passed",
+            "training started",
+            resolved_ref=setup_resolved_ref(),
+        )
+        if self.setup_ts:
+            self._update(text, blocks, ts=self.setup_ts)
+        else:
+            self._post_setup(text, blocks)
+        self._write_setup_sentinel()
+
+    def _post_setup(self, text: str, blocks: list[dict[str, Any]]) -> None:
+        if not self.thread_ts:
+            return
+        response = self._post(text, blocks, thread_ts=self.thread_ts)
+        if response is None:
+            return
+        setup_ts = response.get("ts")
+        if not setup_ts:
+            logger.warning("Slack setup reply did not return a timestamp.")
+            return
+        self.setup_ts = str(setup_ts)
+        self._write_thread()
+
+    def _write_setup_sentinel(self) -> None:
+        path = os.environ.get(SETUP_SENTINEL_ENV, "").strip()
+        if not path:
+            return
+        try:
+            Path(path).write_text("passed\n")
+        except OSError:
+            logger.exception("Could not write setup sentinel %s", path)
 
     def _post_parent(self) -> None:
         fallback, blocks = build_parent_message(self.cfg)
@@ -714,6 +886,9 @@ class TrainMonitor:
         saved_channel = saved.get("channel")
         if saved_channel:
             self.channel = str(saved_channel)
+        setup_ts = saved.get("setup_ts")
+        if setup_ts:
+            self.setup_ts = str(setup_ts)
         progress_ts = saved.get("progress_ts")
         if progress_ts:
             self.progress_ts = str(progress_ts)
@@ -722,10 +897,14 @@ class TrainMonitor:
             self._plot_file_id = str(plot_file_id)
 
     def _write_thread(self) -> None:
+        from lerobot.utils.io_utils import write_json
+
         payload: dict[str, JsonLike] = {
             "thread_ts": self.thread_ts,
             "channel": self.channel,
         }
+        if self.setup_ts:
+            payload["setup_ts"] = self.setup_ts
         if self.progress_ts:
             payload["progress_ts"] = self.progress_ts
         if self._plot_file_id:
@@ -748,6 +927,8 @@ class TrainMonitor:
     def _read_thread(self) -> dict[str, Any] | None:
         if not self._thread_path.is_file():
             return None
+        from lerobot.utils.io_utils import load_json
+
         try:
             data = load_json(self._thread_path)
         except Exception:

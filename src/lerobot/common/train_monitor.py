@@ -247,8 +247,9 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
 def _host_fields() -> dict[str, str]:
     """Machine that is training. Empty discovered values are omitted.
 
-    A Lambda run reports the guest hostname and public IP passed into the
-    container. It does not use the container id from ``socket.gethostname``.
+    A Lambda run reports the guest hostname, public IP, and the supertower
+    tmux attach command passed into the container. It does not use the
+    container id from ``socket.gethostname``.
     """
     host: dict[str, str] = {}
     if os.environ.get("LAMBDA_GPUS", "").strip():
@@ -258,6 +259,9 @@ def _host_fields() -> dict[str, str]:
             host["hostname"] = hostname
         if ip:
             host["ip"] = ip
+        tmux_cmd = os.environ.get("LAMBDA_TMUX_CMD", "").strip()
+        if tmux_cmd:
+            host["tmux"] = tmux_cmd
     else:
         host["hostname"] = host_name()
     for env_name, label in (

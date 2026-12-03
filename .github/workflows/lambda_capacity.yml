@@ -29,7 +29,7 @@ jobs:
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
           # PUSH SHORT-CIRCUIT gpus.
-          PUSH_GPUS: "4"
+          PUSH_GPUS: "2"
         run: |
           set -euo pipefail
           GPUS="${PUSH_GPUS}"

@@ -1,10 +1,10 @@
 # Train on one Lambda GPU box and publish the run.
 #
-# Supertower checks out the dispatch ref and reads its branch name, the same
-# way the manual feature build does. It then resolves a GPU instance. A failed
-# resolution stops the job before a box is launched. The launch script starts
-# the box and runs one container entrypoint, which posts Slack, syncs and
-# validates the dataset, trains, and publishes.
+# Supertower checks out the dispatch ref and resolves a GPU instance. A failed
+# resolution stops the job before a box is launched and writes the job summary.
+# The last step copies the checkout aside and starts lambda_train.sh in tmux,
+# then exits. A green job means the handoff started. Training, Slack, publish,
+# and instance termination continue in that session.
 # Dispatch chooses the dataset, the filename, and 1, 2, or 4 GPUs.
 # The published run is <YYMMDD-HHMMSS>_<yaml filename>, without the
 # directory or extension.
@@ -44,11 +44,6 @@ on:
           - "2"
           - "4"
 
-# A second run waits. It does not cancel a run that already launched a box.
-concurrency:
-  group: lambda-train-setup
-  cancel-in-progress: false
-
 permissions:
   actions: read
   contents: read
@@ -57,7 +52,7 @@ jobs:
   train:
     name: Train and publish
     runs-on: [self-hosted, X64, supertower]
-    timeout-minutes: 1440
+    timeout-minutes: 30
     env:
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
     steps:
@@ -157,7 +152,7 @@ jobs:
             echo "dataset=${DATASET}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Launch, train, publish, terminate
+      - name: Hand off train
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -172,4 +167,4 @@ jobs:
           RESOLVED_REF: ${{ steps.ref.outputs.branch }}
           INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}
           REGION: ${{ steps.instance.outputs.region }}
-        run: ./.github/scripts/lambda_train.sh
+        run: ./.github/scripts/detach_lambda_train.sh

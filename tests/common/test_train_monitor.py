@@ -111,6 +111,7 @@ def test_lambda_host_fields_use_the_instance(tmp_path, monkeypatch):
     monkeypatch.setenv("LAMBDA_IP", "203.0.113.10")
     monkeypatch.setenv("LAMBDA_REGION", "us-west-1")
     monkeypatch.setenv("LAMBDA_GPU_MODEL", "gpu_1x_a10")
+    monkeypatch.setenv("LAMBDA_TMUX_CMD", "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99")
     rows = dict(metadata_rows(_config(tmp_path)))
 
     assert rows["hostname"] == "lambda-box"
@@ -118,6 +119,7 @@ def test_lambda_host_fields_use_the_instance(tmp_path, monkeypatch):
     assert rows["region"] == "us-west-1"
     assert rows["gpu_model"] == "gpu_1x_a10"
     assert rows["gpus"] == "1"
+    assert rows["tmux"] == "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
     assert "container-id" not in rows.values()
 
 

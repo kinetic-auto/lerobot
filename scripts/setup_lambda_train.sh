@@ -14,7 +14,7 @@
 #   --dataset-name NAME  Remote folder under datasets/ (required with --skip-dataset;
 #                        defaults to the basename of --dataset)
 #   --skip-dataset       Dataset is already at the remote path
-#   --skip-build         compose up without --build
+#   --skip-build         accepted, unused; compose pulls the ECR image
 #   --on-lambda          Internal: run the on-box half (clone, docker, compose)
 #   -h, --help
 #
@@ -238,52 +238,10 @@ Container is up. Training is NOT started.
   tmux attach -t train
   docker exec -it lerobot-train bash
 
-Then, inside the container.
-
-Single GPU:
-
-  lerobot-train \\
-    --dataset.root=/data/datasets/${DATASET_NAME} \\
-    --policy.type=act \\
-    --job_name=act-chunk100-aug \\
-    --dataset.image_transforms.enable=true \\
-    --dataset.image_transforms.max_num_transforms=3 \\
-    --policy.chunk_size=100 \\
-    --policy.n_action_steps=100 \\
-    --policy.normalization_mapping='{"ACTION":"MEAN_STD","STATE":"MEAN_STD","VISUAL":"IDENTITY"}' \\
-    --policy.kl_weight=10.0 \\
-    --backbone=resnet18 \\
-    --batch_size=8 \\
-    --steps=100000 \\
-    --save_freq=10000 \\
-    --log_freq=200 \\
-    --dataset.split_ratio='[0.9,0.0,0.1]' \\
-    --accelerator.mixed_precision=bf16 \\
-    --wandb.enable=false
-
-Multi-GPU (DDP; set --num_processes to the GPU count):
-
-  accelerate launch --multi_gpu --num_processes=2 \\
-    \$(which lerobot-train) \\
-    --dataset.root=/data/datasets/${DATASET_NAME} \\
-    --policy.type=act \\
-    --job_name=act-chunk100-aug \\
-    --dataset.image_transforms.enable=true \\
-    --dataset.image_transforms.max_num_transforms=3 \\
-    --policy.chunk_size=100 \\
-    --policy.n_action_steps=100 \\
-    --policy.normalization_mapping='{"ACTION":"MEAN_STD","STATE":"MEAN_STD","VISUAL":"IDENTITY"}' \\
-    --policy.kl_weight=10.0 \\
-    --backbone=resnet18 \\
-    --batch_size=8 \\
-    --steps=100000 \\
-    --save_freq=10000 \\
-    --log_freq=200 \\
-    --dataset.split_ratio='[0.9,0.0,0.1]' \\
-    --accelerator.mixed_precision=bf16 \\
-    --wandb.enable=false
-
-Runs land in model_zoo/${DATASET_NAME}/<job_name> on the box.
+Training is started by the Lambda train GitHub workflow, not from this shell.
+Dispatch it with a filename under .github/train/ and a GPU count of 1, 2, or 4.
+The workflow checks out feat/tensorboard-training, trains on the instance,
+publishes the run, and terminates the box.
 EOF
 }
 
@@ -319,10 +277,8 @@ prepare_lambda_box() {
 
     tmux has-session -t train 2>/dev/null || sg docker -c 'tmux new-session -d -s train'
 
-    build_flag=""
-    [[ "${SKIP_BUILD}" != true ]] && build_flag="--build"
-    log "compose up lerobot-train ${build_flag}"
-    sg docker -c "HOST_UID=${uid} HOST_GID=${gid} LEROBOT_EXTRAS=$(printf %q "${LEROBOT_EXTRAS}") docker compose -f docker/docker-compose.train.yml up -d ${build_flag}"
+    log "compose pull and up lerobot-train"
+    sg docker -c "HOST_UID=${uid} HOST_GID=${gid} docker compose -f docker/docker-compose.train.yml up -d"
 
     verify_container
     print_train_hint

@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Launch one resolved Lambda GPU box and run training on it.
+# Lambda API calls go through lambda_cloud.sh. Slack, dataset sync, validation,
+# training, and publish run inside the container via python -m lerobot.configs.lambda_train.
+#
+# Environment:
+#   LAMBDA_CLOUD_API_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+#   CONFIG_NAME    bare yaml filename
+#   CONFIG_PATH    checkout-relative path found by the workflow
+#   DATASET_S3     dataset object to sync; the models prefix follows this path
+#   GPUS           1, 2, or 4
+#   GIT_REF        dispatch input: branch name or full SHA, shown in Slack
+#   GIT_SHA        full commit the ref resolved to
+#   RESOLVED_REF   branch name from the ref step
+#   INSTANCE_TYPE  gpu_Nx_* from the resolve step
+#   REGION         region from the resolve step
+#   SLACK_BOT_TOKEN  forwarded into the container; the workflow does not post
+
+set -euo pipefail
+
+AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-west-1}"
+SSH_USER="ubuntu"
+SSH_KEY_NAME="supertower"
+SSH_WAIT_SECONDS=1200
+REMOTE_DATA_ROOT="/var/tmp/lerobot"
+ECR_REGISTRY="793453186550.dkr.ecr.us-west-1.amazonaws.com"
+ECR_IMAGE="${ECR_REGISTRY}/kinetic-lerobot:latest"
+SLACK_CHANNEL="C0CLNAGR3H8"
+
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+log() {
+    echo "[lambda_train] $*"
+}
+
+# Actions job page for this run. Falls back to the run page when the job id
+# cannot be read. Empty outside GitHub Actions.
+workflow_job_url() {
+    local server attempt api job_url
+    [[ -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_RUN_ID:-}" ]] || return 0
+    server="${GITHUB_SERVER_URL:-https://github.com}"
+    job_url=""
+    if [[ -n "${GITHUB_TOKEN:-}" ]] && command -v curl >/dev/null && command -v jq >/dev/null; then
+        api="${GITHUB_API_URL:-https://api.github.com}"
+        attempt="${GITHUB_RUN_ATTEMPT:-1}"
+        job_url="$(
+            curl -fsS \
+                -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "${api}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${attempt}/jobs" \
+                | jq -r '[.jobs[] | select(.status == "in_progress") | .html_url] | last // empty'
+        )" || job_url=""
+    fi
+    if [[ -n "${job_url}" ]]; then
+        printf '%s' "${job_url}"
+        return 0
+    fi
+    printf '%s' "${server}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+}
+
+on_instance() {
+    command -v docker >/dev/null || die "docker is not installed"
+    command -v aws >/dev/null || die "aws is not installed"
+    if ! groups | grep -qw docker; then
+        sudo adduser "$(id -un)" docker
+    fi
+    sudo mkdir -p "${REMOTE_DATA_ROOT}/model_zoo"
+    sudo chown -R "$(id -un):$(id -gn)" "${REMOTE_DATA_ROOT}"
+
+    log "logging in to ${ECR_REGISTRY}"
+    sg docker -c "bash -c 'aws ecr get-login-password --region ${AWS_DEFAULT_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}'"
+    sg docker -c "docker pull ${ECR_IMAGE} && docker tag ${ECR_IMAGE} lerobot-train:latest"
+
+    log "running training container"
+    LAMBDA_HOSTNAME="$(hostname)"
+    export LAMBDA_HOSTNAME
+    sg docker -c "docker run --rm --gpus all --shm-size=16g \
+        -v ${REMOTE_DATA_ROOT}:/data \
+        -v ${REMOTE_DATA_ROOT}/model_zoo:/lerobot/model_zoo \
+        -v ${SRC_DIR}:/lerobot/src:ro \
+        -v ${CONFIG_PATH}:/config/train.yaml:ro \
+        -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
+        -e LAMBDA_REGION -e LAMBDA_GPUS -e LAMBDA_GPU_MODEL -e LAMBDA_DATASET_S3 \
+        -e LAMBDA_GIT_REF -e LAMBDA_GIT_SHA -e LAMBDA_RESOLVED_REF -e LAMBDA_CONFIG_NAME \
+        -e LAMBDA_HOSTNAME -e LAMBDA_IP -e LAMBDA_WORKFLOW_URL -e LAMBDA_TMUX_CMD \
+        -e SLACK_BOT_TOKEN -e SLACK_CHANNEL \
+        -e LAMBDA_SETUP_SENTINEL=/data/setup_passed \
+        -w /lerobot \
+        lerobot-train:latest \
+        python -m lerobot.configs.lambda_train /config/train.yaml"
+}
+
+if [[ "${1:-}" == "--on-instance" ]]; then
+    on_instance
+    exit 0
+fi
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=session_name.sh
+source "$(dirname "${BASH_SOURCE[0]}")/session_name.sh"
+CLOUD="${REPO}/.github/scripts/lambda_cloud.sh"
+CONFIG_NAME="${CONFIG_NAME:-}"
+CONFIG_PATH="${CONFIG_PATH:-}"
+DATASET_S3="${DATASET_S3:-}"
+GPUS="${GPUS:-}"
+INSTANCE_TYPE="${INSTANCE_TYPE:-}"
+REGION="${REGION:-}"
+RESOLVED_REF="${RESOLVED_REF:-}"
+GIT_REF="${GIT_REF:-${RESOLVED_REF}}"
+GIT_SHA="${GIT_SHA:-}"
+[[ "${GPUS}" == "1" || "${GPUS}" == "2" || "${GPUS}" == "4" ]] || die "gpus must be 1, 2, or 4, got '${GPUS}'"
+[[ -n "${CONFIG_PATH}" && -f "${REPO}/${CONFIG_PATH}" ]] || die "config not found: ${CONFIG_PATH}"
+CONFIG_FILE="${REPO}/${CONFIG_PATH}"
+[[ -n "${LAMBDA_CLOUD_API_KEY:-}" ]] || die "LAMBDA_CLOUD_API_KEY is not set"
+[[ -n "${AWS_ACCESS_KEY_ID:-}" && -n "${AWS_SECRET_ACCESS_KEY:-}" ]] || die "AWS keys are not set"
+[[ -n "${INSTANCE_TYPE}" && -n "${REGION}" ]] || die "INSTANCE_TYPE and REGION are required"
+[[ -n "${RESOLVED_REF}" ]] || die "RESOLVED_REF is required"
+key="${HOME}/.ssh/id_ed25519"
+[[ -f "${key}" ]] || die "ssh key not found: ${key}"
+
+SSH_OPTS=(
+    -i "${key}"
+    -o IdentitiesOnly=yes
+    -o StrictHostKeyChecking=accept-new
+    -o BatchMode=yes
+    -o ConnectTimeout=10
+    -o ServerAliveInterval=30
+    -o ServerAliveCountMax=240
+)
+
+LEROBOT_SESSION_NAME="${LEROBOT_SESSION_NAME:-$(lerobot_session_name)}"
+log "launching ${INSTANCE_TYPE} in ${REGION} as ${LEROBOT_SESSION_NAME}"
+launch_out="$(mktemp)"
+trap 'rm -f "${launch_out}"' EXIT
+"${CLOUD}" launch \
+    --gpus "${GPUS}" \
+    --instance-type "${INSTANCE_TYPE}" \
+    --region "${REGION}" \
+    --ssh-key-name "${SSH_KEY_NAME}" \
+    --name "${LEROBOT_SESSION_NAME}" | tee "${launch_out}"
+instance_id="$(awk -F= '$1 == "instance_id" { print $2 }' "${launch_out}" | tail -n 1)"
+ip="$(awk -F= '$1 == "ip" { print $2 }' "${launch_out}" | tail -n 1)"
+[[ -n "${instance_id}" && -n "${ip}" ]] || die "launch did not print instance_id and ip"
+
+deadline=$(( $(date +%s) + SSH_WAIT_SECONDS ))
+log "waiting for ssh ${SSH_USER}@${ip}"
+until ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" true; do
+    if (( $(date +%s) >= deadline )); then
+        die "ssh to ${ip} did not come up; instance ${instance_id} was left running"
+    fi
+    sleep 15
+done
+
+# cloud-init may still be installing the guest agent after SSH accepts connections.
+deadline=$(( $(date +%s) + 180 ))
+log "checking lambda-guest-agent on ${ip}"
+while true; do
+    status="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "systemctl is-active lambda-guest-agent" 2>/dev/null || true)"
+    status="${status//$'\r'/}"
+    if [[ "${status}" == "active" ]]; then
+        log "lambda-guest-agent is active"
+        break
+    fi
+    if (( $(date +%s) >= deadline )); then
+        log "lambda-guest-agent is not active (${status:-unreachable}); training will continue"
+        break
+    fi
+    sleep 15
+done
+
+log "copying code to ${ip}"
+ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "mkdir -p ~/train-src"
+rsync -a --delete -e "ssh ${SSH_OPTS[*]}" "${REPO}/src/" "${SSH_USER}@${ip}:~/train-src/"
+scp "${SSH_OPTS[@]}" "${CONFIG_FILE}" "${SSH_USER}@${ip}:~/train.yaml"
+
+log "training on ${ip}"
+LAMBDA_WORKFLOW_URL="$(workflow_job_url)"
+ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
+    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") SRC_DIR=/home/ubuntu/train-src CONFIG_PATH=/home/ubuntu/train.yaml LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") bash -s -- --on-instance" \
+    < "${BASH_SOURCE[0]}"
+
+log "terminating ${instance_id}"
+"${CLOUD}" terminate --instance-id "${instance_id}"
+printf 'instance_id=%s\n' "${instance_id}"
+printf 'gpus=%s\n' "${GPUS}"
+printf 'region=%s\n' "${REGION}"
+printf 'gpu_model=%s\n' "${INSTANCE_TYPE}"

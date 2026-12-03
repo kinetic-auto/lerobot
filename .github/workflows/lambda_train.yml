@@ -1,0 +1,170 @@
+# Train on one Lambda GPU box and publish the run.
+#
+# Supertower checks out the dispatch ref and resolves a GPU instance. A failed
+# resolution stops the job before a box is launched and writes the job summary.
+# The last step copies the checkout aside and starts lambda_train.sh in tmux,
+# then exits. A green job means the handoff started. Training, Slack, publish,
+# and instance termination continue in that session.
+# Dispatch chooses the dataset, the filename, and 1, 2, or 4 GPUs.
+# The published run is <YYMMDD-HHMMSS>_<yaml filename>, without the
+# directory or extension.
+#
+# Requires repository secrets:
+#   gh secret set LAMBDA_CLOUD_API_KEY --repo kinetic-auto/lerobot
+#   gh secret set AWS_ACCESS_KEY_ID --repo kinetic-auto/lerobot
+#   gh secret set AWS_SECRET_ACCESS_KEY --repo kinetic-auto/lerobot
+#   gh secret set SLACK_BOT_TOKEN --repo kinetic-auto/lerobot
+# SLACK_BOT_TOKEN is job environment for every train step.
+
+name: Lambda train
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch name or full SHA to check out
+        type: string
+        required: true
+        default: feat/tensorboard-training
+      config:
+        description: Train YAML filename only, with no directory
+        type: string
+        required: true
+      dataset:
+        description: S3 URI to sync. Bucket and key, no folder layout required.
+        type: string
+        required: true
+      gpus:
+        description: GPU count. Resolves the cheapest available gpu_Nx_* pair.
+        type: choice
+        required: true
+        default: "1"
+        options:
+          - "1"
+          - "2"
+          - "4"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  train:
+    name: Train and publish
+    runs-on: [self-hosted, X64, supertower]
+    timeout-minutes: 30
+    env:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+    steps:
+      - name: Checkout ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve ref
+        id: ref
+        run: |
+          set -euo pipefail
+          # A branch checkout has a name. A SHA checkout is detached, so take
+          # the first remote branch that contains this commit.
+          BRANCH_NAME="$(git rev-parse --abbrev-ref HEAD)"
+          if [[ "${BRANCH_NAME}" == "HEAD" ]]; then
+            BRANCH_NAME="$(
+              git branch -r --contains HEAD \
+                --format='%(refname:short)' 2>/dev/null \
+              | sed 's|^origin/||' \
+              | grep -v '^HEAD' \
+              | head -1 \
+              || true
+            )"
+          fi
+          if [[ -z "${BRANCH_NAME}" ]]; then
+            echo "Error: Could not resolve a branch name for ref '${{ inputs.ref }}'. Ensure the SHA belongs to a remote branch." >&2
+            exit 1
+          fi
+          SHA="$(git rev-parse HEAD)"
+          {
+            echo "branch=${BRANCH_NAME}"
+            echo "sha=${SHA}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved branch: ${BRANCH_NAME}"
+          echo "Resolved sha: ${SHA}"
+
+      - name: Resolve instance
+        id: instance
+        env:
+          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
+          GPUS: ${{ inputs.gpus }}
+        run: |
+          set -euo pipefail
+          echo "resolve gpus=${GPUS}"
+          resolve_out="$(mktemp)"
+          trap 'rm -f "${resolve_out}"' EXIT
+          ./.github/scripts/lambda_cloud.sh resolve \
+            --gpus "${GPUS}" \
+            --instance-type auto | tee "${resolve_out}"
+          instance_type="$(awk -F= '$1 == "instance_type" { print $2 }' "${resolve_out}" | tail -n 1)"
+          region="$(awk -F= '$1 == "region" { print $2 }' "${resolve_out}" | tail -n 1)"
+          if [[ -z "${instance_type}" || -z "${region}" ]]; then
+            echo "error: resolve did not print instance_type and region" >&2
+            exit 1
+          fi
+          {
+            echo "instance_type=${instance_type}"
+            echo "region=${region}"
+            echo "gpus=${GPUS}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check dataset and yaml
+        id: inputs
+        env:
+          DATASET: ${{ inputs.dataset }}
+          CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+          echo "check dataset=${DATASET}"
+          echo "check config=${CONFIG}"
+          if [[ ! "${DATASET}" =~ ^s3://[A-Za-z0-9][A-Za-z0-9.-]{1,61}[A-Za-z0-9]/[^[:space:]/][^[:space:]]*$ ]]; then
+            echo "error: dataset must be an s3 URI with a bucket and a key, got '${DATASET}'" >&2
+            exit 1
+          fi
+          if [[ ! "${CONFIG}" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then
+            echo "error: config must be a yaml filename with no directory, got '${CONFIG}'" >&2
+            exit 1
+          fi
+          mapfile -t matches < <(find . -path './.git' -prune -o -type f -name "${CONFIG}" -print)
+          if [[ ${#matches[@]} -eq 0 ]]; then
+            echo "error: no file named ${CONFIG} in the checkout" >&2
+            exit 1
+          fi
+          if [[ ${#matches[@]} -gt 1 ]]; then
+            echo "error: ${CONFIG} matches more than one file:" >&2
+            printf '%s\n' "${matches[@]}" >&2
+            exit 1
+          fi
+          config_path="${matches[0]#./}"
+          echo "config_path=${config_path}"
+          {
+            echo "config_name=${CONFIG}"
+            echo "config_path=${config_path}"
+            echo "dataset=${DATASET}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Hand off train
+        env:
+          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-west-1
+          CONFIG_NAME: ${{ steps.inputs.outputs.config_name }}
+          CONFIG_PATH: ${{ steps.inputs.outputs.config_path }}
+          DATASET_S3: ${{ steps.inputs.outputs.dataset }}
+          GPUS: ${{ steps.instance.outputs.gpus }}
+          GIT_REF: ${{ inputs.ref }}
+          GIT_SHA: ${{ steps.ref.outputs.sha }}
+          RESOLVED_REF: ${{ steps.ref.outputs.branch }}
+          INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}
+          REGION: ${{ steps.instance.outputs.region }}
+        run: ./.github/scripts/detach_lambda_train.sh

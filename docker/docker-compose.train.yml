@@ -1,10 +1,11 @@
-# GPU training compose for a rented box. Built from docker/Dockerfile.train.
+# GPU training compose for a rented box. The image is pulled from ECR.
+# docker/build-lerobot-train.sh publishes it. This file does not build.
 #
 # First run — create the writable host directories, otherwise Docker creates
 # them as root and the container (running as your uid) cannot write:
 #   mkdir -p model_zoo .train_home
 #
-#   docker compose -f docker/docker-compose.train.yml up --build
+#   docker compose -f docker/docker-compose.train.yml up
 #
 # Paths are as seen INSIDE the container. ${DATA_ROOT:-/var/tmp/lerobot} is
 # mounted at /data. A dataset at /var/tmp/lerobot/datasets/my-session is
@@ -14,28 +15,24 @@
 #
 # Optional env overrides:
 #   DATA_ROOT      — host tree mounted at /data (default: /var/tmp/lerobot)
-#   IMAGE_TAG      — tag for lerobot-train (default: latest)
-#   LEROBOT_EXTRAS — pip extras at build (default: training,dataset_viz,transformers-dep)
+#   IMAGE_TAG      — ECR tag to pull (default: latest). A date tag is YYYY_MM_DD.
 #   SHM_SIZE       — /dev/shm size; DataLoader workers need well above the
 #                    64MB Docker default (default: 16gb)
 #   HOST_UID / HOST_GID — uid:gid the container runs as and that owns the output
-#                    files; also baked into the image as user `lerobot` (default: 1000:1000)
+#                    files (default: 1000:1000)
 #   CUDA_VISIBLE_DEVICES — restrict which GPUs the trainer sees
 #   WANDB_MODE     — offline by default so nothing is uploaded; set to "online"
 #                    with WANDB_API_KEY to stream metrics to wandb
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
+#   AWS_DEFAULT_REGION — forwarded into the container when set on the process
+#                    that starts compose. Not written to a credentials file.
 
 name: lerobot-train
 
 services:
   train:
-    image: lerobot-train:${IMAGE_TAG:-latest}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.train
-      args:
-        LEROBOT_EXTRAS: "${LEROBOT_EXTRAS:-training,dataset_viz,transformers-dep}"
-        HOST_UID: "${HOST_UID:-1000}"
-        HOST_GID: "${HOST_GID:-1000}"
+    image: 793453186550.dkr.ecr.us-west-1.amazonaws.com/kinetic-lerobot:${IMAGE_TAG:-latest}
+    pull_policy: always
     container_name: lerobot-train
     working_dir: /lerobot
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
@@ -57,6 +54,11 @@ services:
       # would hide every GPU from torch instead of leaving the default.
       - WANDB_API_KEY
       - CUDA_VISIBLE_DEVICES
+      # Runtime credentials. Unset on the host means the container has no keys.
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - AWS_DEFAULT_REGION
     volumes:
       - ${DATA_ROOT:-/var/tmp/lerobot}:/data
       - ../model_zoo:/lerobot/model_zoo

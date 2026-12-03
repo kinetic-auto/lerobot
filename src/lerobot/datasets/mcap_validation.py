@@ -42,7 +42,7 @@ MARKDOWN_REPORT_FILE_NAME = "report.md"
 
 
 class Severity(str, Enum):
-    PASS = "pass"
+    PASS = "pass"  # nosec B105 - severity label, not a password
     WARNING = "warning"
     CRITICAL = "critical"
 

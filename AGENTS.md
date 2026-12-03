@@ -8,15 +8,27 @@ LeRobot is a PyTorch-based library for real-world robotics, providing datasets, 
 
 ## Tech Stack
 
-Python 3.12+ · PyTorch · Hugging Face (datasets, Hub, accelerate) · draccus (config/CLI) · Gymnasium (envs) · uv (package management)
+Python 3.10+ · PyTorch · Hugging Face (datasets, Hub, accelerate) · draccus (config/CLI) · Gymnasium (envs) · uv (package management)
+
+This fork’s floor is **3.10** (matches Jetson / Humble manager images). CI still runs on 3.12, which is fine. Do **not** force `uv … --python 3.12` for local work — host `python3.10` or `uv python install 3.10` is correct.
 
 ## Development Setup
 
 ```bash
-uv sync --locked                            # Base dependencies
+# Optional if the host has no 3.10: uv python install 3.10
+# Prefer 3.10 when 3.12 is also installed (uv otherwise picks the newest match):
+echo 3.10 > .python-version                 # gitignored; or pass --python 3.10 on each uv call
+uv sync --locked                            # Base dependencies (uses >=3.10 from pyproject/uv.lock)
 uv sync --locked --extra test --extra dev   # Test + dev tools
+uv sync --locked --extra training           # Train stack (includes slack-sdk + tensorboard)
 uv sync --locked --extra all                # Everything
 git lfs install && git lfs pull             # Test artifacts
+```
+
+If an existing `.venv` was created under the old 3.12 pin, recreate it:
+
+```bash
+rm -rf .venv && echo 3.10 > .python-version && uv sync --locked --extra training --extra test --extra dev
 ```
 
 ## Key Commands
@@ -24,7 +36,7 @@ git lfs install && git lfs pull             # Test artifacts
 ```bash
 uv run pytest tests -svv --maxfail=10                 # All tests
 DEVICE=cuda make test-end-to-end                      # All E2E tests
-pre-commit run --all-files                           # Lint + format (ruff, typos, bandit, etc.)
+uv run pre-commit run --all-files                     # Lint + format (ruff, typos, bandit, etc.)
 ```
 
 ## Architecture (`src/lerobot/`)

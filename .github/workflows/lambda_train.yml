@@ -140,7 +140,7 @@ jobs:
           INPUT_DATASET: ${{ inputs.dataset }}
           INPUT_CONFIG: ${{ inputs.config }}
           # PUSH SHORT-CIRCUIT dataset and yaml filename.
-          PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/door_unlatch/ds-ur-door_unlatch-teleop-v3.2.0/
+          PUSH_DATASET: s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v2.2.0/
           PUSH_CONFIG: quick-example.yaml
         run: |
           set -euo pipefail

@@ -252,14 +252,18 @@ def _run_on_instance(config_path: str) -> None:
         with _log_group("validate dataset"):
             _validate_dataset(Path(spec.cfg.dataset.root or ""))
             setup_ts = _slack(thread_ts, setup_ts, "running", "starting training")
-    except (OSError, RuntimeError, ValueError) as exc:
-        _slack(thread_ts, setup_ts, "failed", str(exc))
-        raise SystemExit(str(exc)) from exc
+        os.environ["SLACK_THREAD_TS"] = thread_ts
+        os.environ["SLACK_SETUP_TS"] = setup_ts
+        with _log_group("train"):
+            _launch_training(config_path, gpus)
+    except Exception as exc:
+        detail = _setup_failure_detail(exc)
+        _fail_setup_unless_passed(thread_ts, setup_ts, detail)
+        raise SystemExit(detail) from exc
+    except SystemExit as exc:
+        _fail_setup_unless_passed(thread_ts, setup_ts, _setup_failure_detail(exc))
+        raise
 
-    os.environ["SLACK_THREAD_TS"] = thread_ts
-    os.environ["SLACK_SETUP_TS"] = setup_ts
-    with _log_group("train"):
-        _launch_training(config_path, gpus)
     with _log_group("publish"):
         _publish(Path("model_zoo") / spec.cfg.dataset_name / name, models_s3)
 
@@ -313,6 +317,28 @@ def _slack(thread_ts: str, setup_ts: str, status: str, detail: str) -> str:
     return posted or setup_ts
 
 
+def _setup_already_passed() -> bool:
+    """True once TrainMonitor has written the setup-passed sentinel."""
+    path = os.environ.get("LAMBDA_SETUP_SENTINEL", "").strip()
+    return bool(path) and Path(path).is_file()
+
+
+def _setup_failure_detail(exc: BaseException) -> str:
+    if isinstance(exc, SystemExit):
+        code = exc.code
+        if isinstance(code, int):
+            return f"training exited ({code})"
+        return str(code).strip() or "training exited"
+    return str(exc).strip() or type(exc).__name__
+
+
+def _fail_setup_unless_passed(thread_ts: str, setup_ts: str, detail: str) -> None:
+    """Mark setup failed unless training already started and wrote the sentinel."""
+    if _setup_already_passed():
+        return
+    _slack(thread_ts, setup_ts, "failed", detail)
+
+
 def _sync_dataset(uri: str, root: Path) -> None:
     if not uri or not root.is_absolute():
         raise ValueError(f"dataset root must be an absolute path, got {root!s}.")
@@ -352,7 +378,7 @@ def _launch_training(config_path: str, gpus: str) -> None:
     ]
     result = subprocess.run(command, check=False)
     if result.returncode != 0:
-        raise SystemExit(result.returncode)
+        raise RuntimeError(f"accelerate launch failed ({result.returncode})")
 
 
 def checkpoint_s3_uri(models_s3: str, checkpoint_dir: Path) -> str:

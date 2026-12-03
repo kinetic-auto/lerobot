@@ -1,5 +1,5 @@
 # Grouped train spec for the Lambda ACT run.
-# dataset.s3 is the object to sync. It is not a lerobot-train flag.
+# The dataset object comes from the workflow dispatch, not this file.
 model:
   backbone: resnet18
   policy:
@@ -12,7 +12,6 @@ model:
       STATE: MEAN_STD
       VISUAL: IDENTITY
 dataset:
-  s3: s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/
   root: /data/datasets/v3.2.0
   image_transforms:
     enable: true
@@ -22,7 +21,6 @@ dataset:
   exclude_features:
     - observation.images.realsense_depth
 training:
-  # The published run is <YYMMDD-HHMMSS>_<this filename>.
   batch_size: 8
   steps: 100000
   save_freq: 10000

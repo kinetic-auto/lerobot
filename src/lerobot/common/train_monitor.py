@@ -16,8 +16,8 @@
 """Slack-thread and TensorBoard monitor for offline training.
 
 The parent Slack message is the run title plus the user's inputs, and it is not
-edited. The first thread reply is the setup status. Supertower and the instance
-update that reply until training starts, including the error when setup fails.
+edited. The first thread reply is the setup status. The instance updates that
+reply until training starts, including the error when setup fails.
 Model, data, training, and host config follow it. The last thread reply is the
 training status, ``icon status  |  progress  |  elapsed``, updated in place, and
 it carries the loss plot. Train and test losses are also written as TensorBoard
@@ -351,7 +351,7 @@ def build_kv_message(icon_key: str, fields: dict[str, str]) -> tuple[str, list[d
 def build_parent_message(cfg: TrainPipelineConfig) -> tuple[str, list[dict[str, Any]]]:
     """Inputs table for a train process that posts its own parent.
 
-    A Lambda run posts this from supertower before the process starts. The
+    A Lambda run posts this on the instance before training starts. The
     dataset is the local root or repo id. The git ref is the user's input
     (``LAMBDA_GIT_REF``), not the resolved checkout. GPU count and config name
     come from ``LAMBDA_GPUS`` and ``LAMBDA_CONFIG_NAME``.

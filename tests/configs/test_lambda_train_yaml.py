@@ -24,7 +24,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lerobot.configs.lambda_train import load_lambda_train_spec, models_s3_uri, run_name, run_stamp
+from lerobot.configs.lambda_train import (
+    _apply_dataset_override,
+    load_lambda_train_spec,
+    models_s3_uri,
+    on_lambda_instance,
+    run_name,
+    run_stamp,
+)
 from lerobot.configs.types import NormalizationMode
 
 _STAMP = "261202-140653"
@@ -39,17 +46,37 @@ def _load_document() -> dict:
     return document
 
 
+def test_ddp_worker_does_not_repeat_the_instance_setup(monkeypatch):
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("LAMBDA_GPUS", raising=False)
+    assert not on_lambda_instance()
+    monkeypatch.setenv("LAMBDA_GPUS", "2")
+    assert on_lambda_instance()
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    assert not on_lambda_instance()
+
+
+def test_dispatch_dataset_replaces_the_yaml_object(monkeypatch):
+    spec = load_lambda_train_spec(_EXAMPLE)
+    monkeypatch.setenv(
+        "LAMBDA_DATASET_S3",
+        "s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.3.0",
+    )
+    _apply_dataset_override(spec)
+    assert spec.dataset_s3.endswith("/teleop/v3.3.0/")
+    assert spec.cfg.dataset.root == "/data/datasets/v3.3.0"
+    assert models_s3_uri(spec, _STAMP, "act-chunk100").endswith(
+        "/teleop/v3.3.0/act/261202-140653_act-chunk100/"
+    )
+
+
 def test_example_yaml_maps_setup_script_args(tmp_path: Path):
     spec = load_lambda_train_spec(_EXAMPLE)
     cfg = spec.cfg
 
-    assert spec.dataset_s3 == (
-        "s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/"
-    )
+    assert spec.dataset_s3 == ""
     assert not hasattr(cfg, "dataset_s3")
-    assert models_s3_uri(spec, _STAMP, run_name(_EXAMPLE)) == (
-        f"s3://kinetic-robotics-learning/models/ur20/door_unlatch/teleop/v3.2.0/act/{_STAMP}_act-chunk100/"
-    )
 
     assert cfg.policy is not None
     assert cfg.policy.type == "act"
@@ -88,19 +115,22 @@ def test_validate_keeps_explicit_output_dir(tmp_path: Path):
     assert spec.cfg.policy.pretrained_backbone_weights == "ResNet18_Weights.IMAGENET1K_V1"
 
 
-def test_dataset_s3_stays_off_the_train_config(tmp_path: Path):
+def test_yaml_rejects_a_dataset_object(tmp_path: Path):
     document = _load_document()
-    document["dataset"]["s3"] = (
-        "s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.0.0"
-    )
+    document["dataset"]["s3"] = "s3://bucket/key"
     path = tmp_path / "other.yaml"
     path.write_text(yaml.safe_dump(document))
+    with pytest.raises(ValueError, match="Unknown dataset"):
+        load_lambda_train_spec(path)
 
-    spec = load_lambda_train_spec(path)
-    assert spec.dataset_s3.endswith("/v3.0.0/")
-    assert not hasattr(spec.cfg, "dataset_s3")
-    assert models_s3_uri(spec, _STAMP, "act-chunk100-aug").endswith(
-        f"/teleop/v3.0.0/act/{_STAMP}_act-chunk100-aug/"
+
+def test_other_s3_uris_publish_under_the_bucket_models_prefix(monkeypatch):
+    spec = load_lambda_train_spec(_EXAMPLE)
+    monkeypatch.setenv("LAMBDA_DATASET_S3", "s3://other-bucket/incoming/set-a")
+    _apply_dataset_override(spec)
+    assert spec.cfg.dataset.root == "/data/datasets/set-a"
+    assert models_s3_uri(spec, _STAMP, "act-chunk100") == (
+        f"s3://other-bucket/models/act/{_STAMP}_act-chunk100/"
     )
 
 

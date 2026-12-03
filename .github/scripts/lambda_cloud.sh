@@ -15,8 +15,8 @@
 #
 # Launch refuses any instance type other than gpu_Nx_* for the requested --gpus.
 # The image is omitted so Lambda uses the default Lambda Stack image. Launch
-# returns once the instance has a public IP. It does not wait for status=active.
-# The caller SSHes to decide the box is usable. The instance is left running.
+# polls until status=active and the instance has a public IP. It does not SSH.
+# Terminate polls until the instance is terminated or no longer listed.
 #
 # Environment:
 #   LAMBDA_CLOUD_API_KEY   Lambda Cloud API key (Bearer token). Never printed.
@@ -27,7 +27,7 @@ set -euo pipefail
 
 API_BASE="https://cloud.lambda.com/api/v1"
 POLL_INTERVAL_SECONDS=15
-POLL_TIMEOUT_SECONDS=600
+POLL_TIMEOUT_SECONDS=1200
 
 # Proximity to AWS us-west-1 (N. California). Lower is closer.
 # Lambda us-west-1 is Lambda's California region, not the AWS region.
@@ -431,9 +431,9 @@ poll_until_ready() {
                 ;;
         esac
 
-        if [[ -n "${ip}" && "${ip}" != "null" ]]; then
+        if [[ "${status}" == "active" && -n "${ip}" && "${ip}" != "null" ]]; then
             print_instance "${body}"
-            log "instance ${id} has ip ${ip} (status=${status}); left running for SSH"
+            log "instance ${id} is active at ${ip}"
             return 0
         fi
 
@@ -445,7 +445,7 @@ poll_until_ready() {
                 echo "status=${status}"
                 echo "ip="
             fi
-            die "timed out after ${POLL_TIMEOUT_SECONDS}s waiting for an ip on ${id}; instance was left running"
+            die "timed out after ${POLL_TIMEOUT_SECONDS}s waiting for ${id} to become active; instance was left running"
         fi
         sleep "${POLL_INTERVAL_SECONDS}"
     done
@@ -471,6 +471,39 @@ terminate_instance() {
           "ip=\(.ip // "")",
           "name=\(.name // "")"
     ' <<<"${body}"
+    poll_until_terminated "${INSTANCE_ID}"
+}
+
+poll_until_terminated() {
+    local id=$1
+    local deadline body status
+    deadline=$(( $(date +%s) + POLL_TIMEOUT_SECONDS ))
+
+    while true; do
+        request GET "/instances/${id}"
+        body=${RESPONSE_BODY}
+        if [[ "${HTTP_CODE}" == "404" ]]; then
+            log "instance ${id} is terminated"
+            printf 'instance_id=%s\nstatus=terminated\n' "${id}"
+            return 0
+        fi
+        if [[ "${HTTP_CODE}" -lt 200 || "${HTTP_CODE}" -ge 300 ]]; then
+            echo "error: GET /instances/${id} returned HTTP ${HTTP_CODE}" >&2
+            echo "${body}" >&2
+            exit 1
+        fi
+        status=$(jq -r '.data.status' <<<"${body}")
+        log "instance ${id} status=${status}"
+        if [[ "${status}" == "terminated" ]]; then
+            print_instance "${body}"
+            return 0
+        fi
+        if (( $(date +%s) >= deadline )); then
+            print_instance "${body}"
+            die "timed out after ${POLL_TIMEOUT_SECONDS}s waiting for ${id} to terminate"
+        fi
+        sleep "${POLL_INTERVAL_SECONDS}"
+    done
 }
 
 while [[ $# -gt 0 ]]; do

@@ -15,10 +15,10 @@
 # limitations under the License.
 """Post or update the Lambda train Slack alert without slack-sdk.
 
-Supertower posts the parent and the setup status, the first thread reply.
-The instance updates that same reply with pass or fail. The training status
-is a later reply and is not posted here. Missing ``SLACK_BOT_TOKEN`` or
-``SLACK_CHANNEL`` prints ``slack=skipped`` and exits 0.
+The instance posts the parent and the setup status, the first thread reply,
+then updates that reply until training starts. The training status is a later
+reply and is not posted here. Missing ``SLACK_BOT_TOKEN`` or ``SLACK_CHANNEL``
+prints ``slack=skipped`` and exits 0.
 
 Example:
 
@@ -52,6 +52,60 @@ from lerobot.common.train_monitor import (
 )
 
 
+def post_inputs(
+    *,
+    dataset: str,
+    git_ref: str,
+    gpus: str,
+    config: str,
+    run_name: str,
+    token: str,
+    channel: str,
+) -> str | None:
+    """Post the parent message. Returns the thread timestamp, or None when Slack skips."""
+    text, blocks = build_inputs_message(
+        dataset=dataset,
+        git_ref=git_ref,
+        gpus=gpus,
+        config=config,
+        run_name=run_name,
+    )
+    response = _api(token, "chat.postMessage", {"channel": channel, "text": text, "blocks": blocks})
+    if response is None:
+        return None
+    thread_ts = str(response.get("ts") or "")
+    return thread_ts or None
+
+
+def set_setup_status(
+    *,
+    thread_ts: str,
+    status_ts: str,
+    status: str,
+    detail: str,
+    token: str,
+    channel: str,
+) -> str | None:
+    """Post or update the setup reply. Returns the reply timestamp, or None when Slack skips."""
+    text, blocks = build_setup_status_message(status, detail, resolved_ref=setup_resolved_ref())
+    if status_ts:
+        response = _api(
+            token,
+            "chat.update",
+            {"channel": channel, "ts": status_ts, "text": text, "blocks": blocks},
+        )
+        return status_ts if response is not None else None
+    response = _api(
+        token,
+        "chat.postMessage",
+        {"channel": channel, "thread_ts": thread_ts, "text": text, "blocks": blocks},
+    )
+    if response is None:
+        return None
+    posted = str(response.get("ts") or "")
+    return posted or None
+
+
 def main(argv: list[str] | None = None) -> int:
     """Post the inputs parent or set the status reply. Never raises for Slack."""
     parser = argparse.ArgumentParser(description="Post the Lambda train Slack alert.")
@@ -78,52 +132,30 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "post-inputs":
-        text, blocks = build_inputs_message(
+        thread_ts = post_inputs(
             dataset=args.dataset,
             git_ref=args.git_ref,
             gpus=args.gpus,
             config=args.config,
             run_name=args.run_name,
+            token=token,
+            channel=channel,
         )
-        response = _api(
-            token,
-            "chat.postMessage",
-            {"channel": channel, "text": text, "blocks": blocks},
-        )
-        if response is None:
-            return 0
-        thread_ts = str(response.get("ts") or "")
         if thread_ts:
             print(f"thread_ts={thread_ts}")
-        posted_channel = str(response.get("channel") or channel)
-        print(f"channel={posted_channel}")
+            print(f"channel={channel}")
         return 0
 
-    text, blocks = build_setup_status_message(
-        args.status,
-        args.detail,
-        resolved_ref=setup_resolved_ref(),
+    setup_ts = set_setup_status(
+        thread_ts=args.thread_ts,
+        status_ts=str(args.status_ts or "").strip(),
+        status=args.status,
+        detail=args.detail,
+        token=token,
+        channel=channel,
     )
-    setup_ts = str(args.status_ts or "").strip()
     if setup_ts:
-        response = _api(
-            token,
-            "chat.update",
-            {"channel": channel, "ts": setup_ts, "text": text, "blocks": blocks},
-        )
-        if response is not None:
-            print(f"setup_ts={setup_ts}")
-        return 0
-    response = _api(
-        token,
-        "chat.postMessage",
-        {"channel": channel, "thread_ts": args.thread_ts, "text": text, "blocks": blocks},
-    )
-    if response is None:
-        return 0
-    posted = str(response.get("ts") or "")
-    if posted:
-        print(f"setup_ts={posted}")
+        print(f"setup_ts={setup_ts}")
     return 0
 
 

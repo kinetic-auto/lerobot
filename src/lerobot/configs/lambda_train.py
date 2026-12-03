@@ -16,17 +16,20 @@
 """Load a grouped Lambda train YAML into TrainPipelineConfig.
 
 The document has three sections: ``model``, ``dataset``, and ``training``.
-``dataset.s3`` stays on :class:`LambdaTrainSpec` and is not copied onto the
-train config. It is the source object and the identity of the published run.
+The dataset object comes from the dispatch input, not the yaml. It is stored
+on :class:`LambdaTrainSpec` and is not copied onto the train config.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -43,8 +46,9 @@ from lerobot.transforms import ImageTransformsConfig
 
 _TOP_LEVEL = frozenset({"model", "dataset", "training"})
 _MODEL_FIELDS = frozenset({"backbone", "policy"})
-_DATASET_FIELDS = frozenset({"s3", "root", "image_transforms", "split_ratio", "exclude_features"})
-_DATASET_S3 = re.compile(
+_DATASET_FIELDS = frozenset({"root", "image_transforms", "split_ratio", "exclude_features"})
+_S3_URI = re.compile(r"^s3://(?P<bucket>[A-Za-z0-9][A-Za-z0-9.\-]{1,61}[A-Za-z0-9])/(?P<key>\S*\S)$")
+_LEGACY_DATASET_S3 = re.compile(
     r"^s3://kinetic-robotics-learning/datasets/lerobotv3/"
     r"(?P<hw>[^/]+)/(?P<task>[^/]+)/(?P<env>[^/]+)/(?P<ref>[^/]+)/?$"
 )
@@ -58,6 +62,7 @@ _MONITOR_FIELDS = frozenset({"enable"})
 _PACIFIC = ZoneInfo("America/Los_Angeles")
 _RUN_STAMP = re.compile(r"^\d{6}-\d{6}$")
 _RUN_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+_SLACK_CHANNEL = "C0CLNAGR3H8"
 
 
 @dataclass
@@ -75,7 +80,7 @@ def load_lambda_train_spec(path: str | Path) -> LambdaTrainSpec:
         path: Path to a YAML document with ``model``, ``dataset``, and ``training``.
 
     Returns:
-        The train config and ``dataset.s3``. The object URI is not written onto the config.
+        The train config. ``dataset_s3`` is empty until a dispatch URI is applied.
 
     Raises:
         ValueError: The document is not a mapping, a section is missing or unknown,
@@ -101,12 +106,9 @@ def load_lambda_train_spec(path: str | Path) -> LambdaTrainSpec:
         raise ValueError("model is missing required field 'backbone'.")
     if "policy" not in model:
         raise ValueError("model is missing required field 'policy'.")
-    if "s3" not in dataset:
-        raise ValueError("dataset is missing required field 's3'.")
     if "root" not in dataset:
         raise ValueError("dataset is missing required field 'root'.")
 
-    dataset_s3 = _parse_dataset_s3(dataset["s3"])
     cfg = TrainPipelineConfig(
         dataset=_parse_dataset(dataset),
         policy=_parse_policy(_require_mapping(model["policy"], "model.policy")),
@@ -116,7 +118,7 @@ def load_lambda_train_spec(path: str | Path) -> LambdaTrainSpec:
         monitor=_parse_monitor(training.get("monitor")),
         **_training_scalars(training),
     )
-    return LambdaTrainSpec(cfg=cfg, dataset_s3=dataset_s3)
+    return LambdaTrainSpec(cfg=cfg, dataset_s3="")
 
 
 def run_stamp(now: datetime) -> str:
@@ -154,36 +156,52 @@ def run_name(config_path: str | Path) -> str:
 def models_s3_uri(spec: LambdaTrainSpec, stamp: str, name: str) -> str:
     """S3 URI where this run is published.
 
-    ``.../datasets/lerobotv3/<hw>/<task>/<env>/<ref>/`` becomes
-    ``.../models/<hw>/<task>/<env>/<ref>/<policy>/<YYMMDD-HHMMSS>_<run name>/``.
-    ``stamp`` is Pacific wall time. ``name`` is the yaml filename slug.
+    A legacy ``datasets/lerobotv3/<hw>/<task>/<env>/<ref>/`` object keeps that
+    layout under ``models/``. Any other accepted URI publishes at
+    ``s3://<bucket>/models/<policy>/<stamp>_<run>/``.
     """
     if _RUN_STAMP.match(stamp) is None:
         raise ValueError(f"run stamp must be YYMMDD-HHMMSS, got {stamp!r}.")
     if _RUN_NAME.match(name) is None:
         raise ValueError(f"run name must be a sanitized slug, got {name!r}.")
-    match = _DATASET_S3.match(spec.dataset_s3)
-    if match is None:
-        raise ValueError(f"dataset.s3 is not a dataset object URI: {spec.dataset_s3!r}.")
     policy = spec.cfg.policy
     if policy is None or not policy.type:
         raise ValueError("model.policy.type is required to publish the run.")
-    parts = match.groupdict()
-    return (
-        "s3://kinetic-robotics-learning/models/"
-        f"{parts['hw']}/{parts['task']}/{parts['env']}/{parts['ref']}/"
-        f"{policy.type}/{stamp}_{name}/"
-    )
+    legacy = _LEGACY_DATASET_S3.match(spec.dataset_s3)
+    if legacy is not None:
+        parts = legacy.groupdict()
+        return (
+            "s3://kinetic-robotics-learning/models/"
+            f"{parts['hw']}/{parts['task']}/{parts['env']}/{parts['ref']}/"
+            f"{policy.type}/{stamp}_{name}/"
+        )
+    match = _S3_URI.match(spec.dataset_s3)
+    if match is None:
+        raise ValueError(f"dataset object is not an s3 URI: {spec.dataset_s3!r}.")
+    return f"s3://{match.group('bucket')}/models/{policy.type}/{stamp}_{name}/"
+
+
+def on_lambda_instance() -> bool:
+    """True for the container parent process of a Lambda run, not a DDP worker."""
+    if os.environ.get("LOCAL_RANK") or os.environ.get("RANK"):
+        return False
+    return bool(os.environ.get("LAMBDA_GPUS", "").strip())
 
 
 def main() -> None:
-    """Train from one grouped YAML. Used by the Lambda instance, including DDP."""
+    """Train from one grouped YAML. On Lambda, also sync, validate, and publish."""
     if len(sys.argv) != 2:
         raise SystemExit("usage: python -m lerobot.configs.lambda_train CONFIG.yaml")
     config_path = sys.argv[1]
+    if on_lambda_instance():
+        _run_on_instance(config_path)
+        return
+    _train_only(config_path)
+
+
+def _train_only(config_path: str) -> None:
     spec = load_lambda_train_spec(config_path)
-    # The instance mounts the file as train.yaml. LAMBDA_CONFIG_NAME is the
-    # original filename, which is the only source of the run name.
+    _apply_dataset_override(spec)
     named = os.environ.get("LAMBDA_CONFIG_NAME", "").strip()
     try:
         spec.cfg.job_name = run_name(named or config_path)
@@ -192,6 +210,170 @@ def main() -> None:
     from lerobot.scripts.lerobot_train import train
 
     train(spec.cfg)
+
+
+def _apply_dataset_override(spec: LambdaTrainSpec) -> None:
+    """Set the dataset object from ``LAMBDA_DATASET_S3`` and the local mount from its leaf."""
+    raw = os.environ.get("LAMBDA_DATASET_S3", "").strip()
+    if not raw:
+        return
+    spec.dataset_s3 = _parse_dataset_s3(raw)
+    leaf = spec.dataset_s3.rstrip("/").rsplit("/", 1)[-1]
+    spec.cfg.dataset.root = f"/data/datasets/{leaf}"
+
+
+def _run_on_instance(config_path: str) -> None:
+    """Sync, validate, train, and publish. Slack starts here, not on the runner."""
+    spec = load_lambda_train_spec(config_path)
+    _apply_dataset_override(spec)
+    config_name = os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or Path(config_path).name
+    try:
+        name = run_name(config_name)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    spec.cfg.job_name = name
+    stamp = run_stamp(datetime.now(timezone.utc))
+    models_s3 = models_s3_uri(spec, stamp, name)
+    os.environ["LAMBDA_MODELS_S3"] = models_s3
+    os.environ.setdefault("SLACK_CHANNEL", _SLACK_CHANNEL)
+    gpus = os.environ.get("LAMBDA_GPUS", "1").strip()
+    thread_ts, setup_ts = _open_slack(spec.dataset_s3, gpus, config_name, name)
+
+    try:
+        with _log_group("sync dataset"):
+            _sync_dataset(spec.dataset_s3, Path(spec.cfg.dataset.root or ""))
+            setup_ts = _slack(thread_ts, setup_ts, "running", "validating the dataset")
+        with _log_group("validate dataset"):
+            _validate_dataset(Path(spec.cfg.dataset.root or ""))
+            setup_ts = _slack(thread_ts, setup_ts, "running", "starting training")
+    except (OSError, RuntimeError, ValueError) as exc:
+        _slack(thread_ts, setup_ts, "failed", str(exc))
+        raise SystemExit(str(exc)) from exc
+
+    os.environ["SLACK_THREAD_TS"] = thread_ts
+    os.environ["SLACK_SETUP_TS"] = setup_ts
+    with _log_group("train"):
+        _launch_training(config_path, gpus)
+    with _log_group("publish"):
+        _publish(Path("model_zoo") / spec.cfg.dataset_name / name, models_s3)
+
+
+def _open_slack(dataset_s3: str, gpus: str, config_name: str, run: str) -> tuple[str, str]:
+    from lerobot.scripts.slack_alert import post_inputs, set_setup_status
+
+    token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+    channel = os.environ.get("SLACK_CHANNEL", "").strip()
+    if not token or not channel:
+        return "", ""
+    thread_ts = post_inputs(
+        dataset=dataset_s3,
+        git_ref=os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown",
+        gpus=gpus,
+        config=config_name,
+        run_name=run,
+        token=token,
+        channel=channel,
+    )
+    if not thread_ts:
+        return "", ""
+    setup_ts = set_setup_status(
+        thread_ts=thread_ts,
+        status_ts="",
+        status="running",
+        detail="syncing the dataset",
+        token=token,
+        channel=channel,
+    )
+    return thread_ts, setup_ts or ""
+
+
+def _slack(thread_ts: str, setup_ts: str, status: str, detail: str) -> str:
+    if not thread_ts:
+        return setup_ts
+    from lerobot.scripts.slack_alert import set_setup_status
+
+    token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+    channel = os.environ.get("SLACK_CHANNEL", "").strip()
+    if not token or not channel:
+        return setup_ts
+    posted = set_setup_status(
+        thread_ts=thread_ts,
+        status_ts=setup_ts,
+        status=status,
+        detail=detail,
+        token=token,
+        channel=channel,
+    )
+    return posted or setup_ts
+
+
+def _sync_dataset(uri: str, root: Path) -> None:
+    if not uri or not root.is_absolute():
+        raise ValueError(f"dataset root must be an absolute path, got {root!s}.")
+    root.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(["aws", "s3", "sync", uri, str(root)], check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"syncing the dataset failed ({result.returncode})")
+    if not (root / "meta" / "info.json").is_file():
+        raise RuntimeError(f"sync finished without {root / 'meta' / 'info.json'}")
+
+
+def _validate_dataset(root: Path) -> None:
+    from lerobot.datasets.dataset_validation import validate_dataset
+
+    results = validate_dataset(root, "local/dataset")
+    failed = [result for result in results if not result.passed]
+    for result in results:
+        state = "OK" if result.passed else "FAIL"
+        print(f"[{state}] {result.name}: {result.detail}", flush=True)
+    if failed:
+        raise RuntimeError("validating the dataset failed")
+
+
+def _launch_training(config_path: str, gpus: str) -> None:
+    count = int(gpus) if gpus.isdigit() else 1
+    if count <= 1:
+        _train_only(config_path)
+        return
+    command = [
+        "accelerate",
+        "launch",
+        "--multi_gpu",
+        f"--num_processes={count}",
+        sys.executable,
+        "-m",
+        "lerobot.configs.lambda_train",
+        config_path,
+    ]
+    result = subprocess.run(command, check=False)
+    if result.returncode != 0:
+        raise SystemExit(result.returncode)
+
+
+def _publish(run_dir: Path, models_s3: str) -> None:
+    if not run_dir.is_dir():
+        raise SystemExit(f"training finished without {run_dir}")
+    listed = subprocess.run(
+        ["aws", "s3", "ls", models_s3, "--recursive"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if listed.stdout.strip():
+        raise SystemExit(f"refusing to overwrite {models_s3}")
+    result = subprocess.run(["aws", "s3", "sync", f"{run_dir}/", models_s3], check=False)
+    if result.returncode != 0:
+        raise SystemExit(f"publishing {run_dir} failed ({result.returncode})")
+    print(f"published {models_s3}", flush=True)
+
+
+@contextmanager
+def _log_group(name: str) -> Iterator[None]:
+    print(f"::group::{name}", flush=True)
+    try:
+        yield
+    finally:
+        print("::endgroup::", flush=True)
 
 
 def _sanitize_run_name(value: str) -> str:
@@ -212,12 +394,9 @@ def _sanitize_run_name(value: str) -> str:
 
 
 def _parse_dataset_s3(value: Any) -> str:
-    if not isinstance(value, str) or _DATASET_S3.match(value) is None:
-        raise ValueError(
-            "dataset.s3 must be "
-            "s3://kinetic-robotics-learning/datasets/lerobotv3/<hw>/<task>/<env>/<ref>/, "
-            f"got {value!r}."
-        )
+    match = _S3_URI.match(value) if isinstance(value, str) else None
+    if match is None or not match.group("key").strip("/"):
+        raise ValueError(f"dataset object must be an s3 URI with a bucket and a key, got {value!r}.")
     return value if value.endswith("/") else f"{value}/"
 
 
@@ -287,9 +466,7 @@ def _parse_exclude_features(value: Any) -> list[str] | None:
         raise ValueError("dataset.exclude_features must not contain duplicates.")
     invalid = [item for item in value if not item.startswith("observation.")]
     if invalid:
-        raise ValueError(
-            f"dataset.exclude_features entries must start with 'observation.', got {invalid}."
-        )
+        raise ValueError(f"dataset.exclude_features entries must start with 'observation.', got {invalid}.")
     return list(value)
 
 

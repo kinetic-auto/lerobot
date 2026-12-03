@@ -82,10 +82,7 @@ jobs:
           response="$(curl -sS -X POST https://slack.com/api/auth.test \
             -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
             -H "Content-type: application/json; charset=utf-8")"
-          python3 -c 'import json,sys; data=json.loads(sys.stdin.read());
-ok = bool(data.get("ok")); err = data.get("error") or "auth.test failed";
-print("slack_auth=ok" if ok else "slack_auth=" + err);
-raise SystemExit(0 if ok else 1)' <<<"${response}"
+          printf '%s' "${response}" | python3 -c 'import json,sys; data=json.loads(sys.stdin.read()); ok=bool(data.get("ok")); err=data.get("error") or "auth.test failed"; print("slack_auth=ok" if ok else "slack_auth="+err); raise SystemExit(0 if ok else 1)'
 
       - name: Checkout ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

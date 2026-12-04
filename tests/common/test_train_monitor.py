@@ -16,6 +16,8 @@ import logging
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from lerobot.common.train_monitor import (
     TrainMonitor,
     build_inputs_message,
@@ -23,6 +25,7 @@ from lerobot.common.train_monitor import (
     build_monitor_message,
     build_setup_status_message,
     build_status_message,
+    build_training_failed_message,
     git_ref_row,
     metadata_rows,
     resolved_git_ref,
@@ -31,6 +34,11 @@ from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.utils.io_utils import load_json, write_json
+
+
+@pytest.fixture(autouse=True)
+def _clear_dispatcher_env(monkeypatch):
+    monkeypatch.delenv("SLACK_MENTION", raising=False)
 
 
 def _config(tmp_path: Path) -> TrainPipelineConfig:
@@ -63,11 +71,28 @@ def _link_urls(blocks: object) -> list[str]:
     return urls
 
 
+def test_tmux_value_is_a_code_block():
+    command = "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
+    _text, blocks = build_kv_message("host", {"ssh": "ubuntu@203.0.113.10", "tmux": command})
+
+    rows = blocks[1]["rows"]
+    assert rows[0][1] == {"type": "raw_text", "text": "ubuntu@203.0.113.10"}
+    assert rows[1][1] == {
+        "type": "rich_text",
+        "elements": [
+            {
+                "type": "rich_text_preformatted",
+                "elements": [{"type": "text", "text": command}],
+            }
+        ],
+    }
+
+
 def test_kv_message_uses_the_section_icon():
     text, blocks = build_kv_message("model", {"policy": "act"})
 
-    assert text == "MODEL :brain:\npolicy: act"
-    assert blocks[0]["text"]["text"] == "*MODEL :brain:*"
+    assert text == ":brain: MODEL\npolicy: act"
+    assert blocks[0]["text"]["text"] == "*:brain: MODEL*"
     assert blocks[1]["type"] == "table"
 
 
@@ -96,7 +121,7 @@ def test_metadata_rows_include_run_fields(tmp_path, monkeypatch):
     assert "output_dir" not in rows
     assert "tensorboard" not in rows
     assert "wandb" not in rows
-    assert rows["s3"] == "s3://lerobot-train-outputs/model_zoo/dataset/custom-job/"
+    assert "models" not in rows
     assert rows["hostname"] == "train-box"
     assert "sha" not in rows
     assert "region" not in rows
@@ -114,12 +139,14 @@ def test_lambda_host_fields_use_the_instance(tmp_path, monkeypatch):
     monkeypatch.setenv("LAMBDA_TMUX_CMD", "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99")
     rows = dict(metadata_rows(_config(tmp_path)))
 
-    assert rows["hostname"] == "lambda-box"
-    assert rows["ip"] == "203.0.113.10"
+    assert rows["ssh"] == "ubuntu@203.0.113.10"
+    assert "hostname" not in rows
+    assert "ip" not in rows
     assert rows["region"] == "us-west-1"
     assert rows["gpu_model"] == "gpu_1x_a10"
-    assert rows["gpus"] == "1"
+    assert "gpus" not in rows
     assert rows["tmux"] == "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
+    assert "lambda-box" not in rows.values()
     assert "container-id" not in rows.values()
 
 
@@ -132,11 +159,11 @@ def test_inputs_message_links_the_dataset(monkeypatch):
         config="act-chunk100.yaml",
     )
 
-    assert text.startswith("WORKFLOW :robot_face:\n")
+    assert text.startswith("LAMBDA_TRAIN\n")
     assert "ref: feat/tensorboard-training" in text
     assert "gpus: 1" in text
     assert "run name:" not in text
-    assert blocks[0]["text"]["text"] == "*WORKFLOW :robot_face:*"
+    assert blocks[0]["text"]["text"] == "*LAMBDA_TRAIN*"
     assert blocks[1]["type"] == "table"
     assert _link_urls(blocks) == [
         "https://s3.console.aws.amazon.com/s3/buckets/kinetic-robotics-learning"
@@ -187,8 +214,55 @@ def test_inputs_message_links_the_workflow_job(monkeypatch):
         config="example.yaml",
     )
 
-    assert text.startswith(f"WORKFLOW :robot_face: {job}\n")
-    assert blocks[0]["text"]["text"] == f"*<{job}|WORKFLOW> :robot_face:*"
+    assert text.startswith(f"LAMBDA_TRAIN {job}\n")
+    assert blocks[0]["text"]["text"] == f"*<{job}|LAMBDA_TRAIN>*"
+
+
+def test_inputs_message_mentions_the_dispatcher_in_the_title(monkeypatch):
+    monkeypatch.delenv("LAMBDA_WORKFLOW_URL", raising=False)
+    monkeypatch.setenv("SLACK_MENTION", "<@U09GFTPC15J>")
+    text, blocks = build_inputs_message(
+        dataset="s3://bucket/datasets/set/",
+        git_ref="feat/tensorboard-training",
+        gpus="1",
+        config="example.yaml",
+    )
+
+    assert text.startswith("LAMBDA_TRAIN <@U09GFTPC15J>\n")
+    assert "dispatched by" not in text
+    assert blocks[0]["text"]["text"] == "*LAMBDA_TRAIN <@U09GFTPC15J>*"
+    assert blocks[1]["type"] == "table"
+
+
+def test_inputs_message_mentions_the_dispatcher_outside_the_job_link(monkeypatch):
+    job = "https://github.com/kinetic-auto/lerobot/actions/runs/1/job/2"
+    monkeypatch.setenv("LAMBDA_WORKFLOW_URL", job)
+    monkeypatch.setenv("SLACK_MENTION", "<@U09GFTPC15J>")
+    text, blocks = build_inputs_message(
+        dataset="s3://bucket/datasets/set/",
+        git_ref="feat/tensorboard-training",
+        gpus="1",
+        config="example.yaml",
+    )
+
+    assert text.startswith(f"LAMBDA_TRAIN <@U09GFTPC15J> {job}\n")
+    assert blocks[0]["text"]["text"] == f"*<{job}|LAMBDA_TRAIN> <@U09GFTPC15J>*"
+
+
+def test_invalid_mention_is_omitted_from_the_title(monkeypatch):
+    monkeypatch.delenv("LAMBDA_WORKFLOW_URL", raising=False)
+    monkeypatch.setenv("SLACK_MENTION", "<!channel>")
+    text, blocks = build_inputs_message(
+        dataset="s3://bucket/datasets/set/",
+        git_ref="feat/tensorboard-training",
+        gpus="1",
+        config="example.yaml",
+    )
+
+    assert text.startswith("LAMBDA_TRAIN\n")
+    assert "<!" not in text
+    assert blocks[0]["text"]["text"] == "*LAMBDA_TRAIN*"
+    assert blocks[1]["type"] == "table"
 
 
 def test_status_message_is_status_and_detail():
@@ -244,6 +318,47 @@ def test_setup_status_is_red_on_failure():
     ]
 
 
+def test_setup_failure_does_not_mention_the_dispatcher(monkeypatch):
+    monkeypatch.setenv("SLACK_MENTION", "<@U08JKBAESJE>")
+    text, blocks = build_setup_status_message("failed", "could not resolve a 1-GPU instance")
+
+    assert text == ":red_circle: setup failed  |  could not resolve a 1-GPU instance"
+    assert "<@" not in text
+    assert blocks[0]["text"]["text"] == f"*{text}*"
+
+
+def test_setup_running_does_not_mention_the_dispatcher(monkeypatch):
+    monkeypatch.setenv("SLACK_MENTION", "<@U08JKBAESJE>")
+    text, _blocks = build_setup_status_message("running", "syncing the dataset")
+
+    assert text == ":large_green_circle: setup running  |  syncing the dataset"
+
+
+def test_finished_monitor_does_not_mention_the_dispatcher(monkeypatch):
+    monkeypatch.setenv("SLACK_MENTION", "<@U0909QLDQMR>")
+    text, blocks = build_monitor_message("finished", "100%", "1h")
+
+    assert text == ":bar_chart: finished  |  100%  |  1h"
+    assert "<@" not in text
+    assert blocks[0]["text"]["text"] == f"*{text}*"
+
+
+def test_running_monitor_does_not_mention_the_dispatcher(monkeypatch):
+    monkeypatch.setenv("SLACK_MENTION", "<@U0909QLDQMR>")
+    text, _blocks = build_monitor_message("running", "10%", "2m 4s")
+
+    assert text == ":bar_chart: running  |  10%  |  2m 4s"
+
+
+def test_training_failed_reply_does_not_mention_the_dispatcher(monkeypatch):
+    monkeypatch.setenv("SLACK_MENTION", "<@U09GFTPC15J>")
+    text, blocks = build_training_failed_message("training crashed")
+
+    assert text == ":red_circle: training failed  |  training crashed"
+    assert "<@" not in text
+    assert blocks[0]["text"]["text"] == f"*{text}*"
+
+
 def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     monkeypatch.setattr("lerobot.common.train_monitor.resolved_git_ref", lambda: None)
     monkeypatch.setattr("lerobot.common.train_monitor.host_name", lambda: "train-box")
@@ -261,6 +376,7 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
         {"ts": "1710000000.000130", "channel": "C1"},
         {"ts": "1710000000.000140", "channel": "C1"},
         {"ts": "1710000000.000200", "channel": "C1"},
+        {"ts": "1710000000.000210", "channel": "C1"},
     ]
     monitor = TrainMonitor(cfg, client=client, writer=MagicMock())
 
@@ -270,27 +386,35 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     parent = posts[0].kwargs
     assert parent["channel"] == "C1"
     assert "thread_ts" not in parent
-    assert parent["text"].startswith("WORKFLOW :robot_face:\n")
-    assert "dataset: user/dataset" in parent["text"]
+    assert parent["text"].startswith("LAMBDA_TRAIN\n")
+    assert "ds: user/dataset" in parent["text"]
     assert "ref: feat/tensorboard-training" in parent["text"]
     assert "gpus: 1" in parent["text"]
     assert "config: n/a" in parent["text"]
     assert "run name:" not in parent["text"]
-    assert parent["blocks"][0]["text"]["text"] == "*WORKFLOW :robot_face:*"
+    assert parent["blocks"][0]["text"]["text"] == "*LAMBDA_TRAIN*"
     assert parent["blocks"][1]["type"] == "table"
     setup_reply = posts[1].kwargs
     assert setup_reply["thread_ts"] == "1710000000.000100"
     assert setup_reply["text"] == ":large_green_circle: setup passed  |  training started"
-    headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[2:6]]
-    assert headings == [
-        "*MODEL :brain:*",
-        "*DATA :file_folder:*",
-        "*TRAINING :gear:*",
-        "*HOST :computer:*",
+    model, data, training_post, host = (post.kwargs for post in posts[2:6])
+    assert model["blocks"][0] == {"type": "divider"}
+    assert model["text"].startswith("---\n")
+    headings = [
+        next(block["text"]["text"] for block in post["blocks"] if block.get("type") == "section")
+        for post in (model, data, training_post, host)
     ]
-    for post in posts[2:6]:
-        assert post.kwargs["thread_ts"] == "1710000000.000100"
-        assert post.kwargs["blocks"][1]["type"] == "table"
+    assert headings == [
+        "*:brain: MODEL*",
+        "*:file_folder: DATA*",
+        "*:gear: TRAINING*",
+        "*:computer: HOST*",
+    ]
+    assert host["blocks"][-1] == {"type": "divider"}
+    assert host["text"].endswith("\n---")
+    for post in (model, data, training_post, host):
+        assert post["thread_ts"] == "1710000000.000100"
+        assert any(block.get("type") == "table" for block in post["blocks"])
     training = posts[4].kwargs
     assert "hostname" not in training["text"]
     assert "wandb" not in training["text"]
@@ -300,15 +424,20 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     assert "dataset: user/dataset" not in posts[3].kwargs["text"]
     assert "hostname: train-box" in posts[5].kwargs["text"]
     assert "sha:" not in posts[5].kwargs["text"]
+    assert "models" not in training["text"]
     monitor_reply = posts[6].kwargs
     assert monitor_reply["thread_ts"] == "1710000000.000100"
     assert monitor_reply["text"].startswith(":bar_chart: running  |  0%  |  ")
     assert [block["type"] for block in monitor_reply["blocks"]] == ["section"]
-    s3_links = [url for url in _link_urls(training["blocks"]) if "s3.console.aws.amazon.com" in url]
-    assert s3_links == [
+    models = posts[7].kwargs
+    assert models["thread_ts"] == "1710000000.000100"
+    assert [block["type"] for block in models["blocks"]] == ["actions"]
+    button = models["blocks"][0]["elements"][0]
+    assert button["text"] == {"type": "plain_text", "text": "models"}
+    assert button["url"] == (
         "https://s3.console.aws.amazon.com/s3/buckets/lerobot-train-outputs"
         "?region=us-west-1&prefix=model_zoo/dataset/custom-job/"
-    ]
+    )
     saved = load_json(cfg.output_dir / "monitor" / "slack_thread.json")
     assert saved == {
         "thread_ts": "1710000000.000100",
@@ -332,6 +461,7 @@ def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, 
         {"ts": "1710000000.000130", "channel": "C1"},
         {"ts": "1710000000.000140", "channel": "C1"},
         {"ts": "1710000000.000200", "channel": "C1"},
+        {"ts": "1710000000.000210", "channel": "C1"},
     ]
     client.chat_update.return_value = {"ok": True, "ts": "1710000000.000150", "channel": "C1"}
     monitor = TrainMonitor(cfg, client=client, writer=MagicMock())
@@ -339,13 +469,19 @@ def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, 
     monitor.start(0)
 
     posts = client.chat_postMessage.call_args_list
-    assert len(posts) == 5
-    headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[:4]]
+    assert len(posts) == 6
+    sections = [post.kwargs for post in posts[:4]]
+    assert sections[0]["blocks"][0] == {"type": "divider"}
+    assert sections[-1]["blocks"][-1] == {"type": "divider"}
+    headings = [
+        next(block["text"]["text"] for block in post["blocks"] if block.get("type") == "section")
+        for post in sections
+    ]
     assert headings == [
-        "*MODEL :brain:*",
-        "*DATA :file_folder:*",
-        "*TRAINING :gear:*",
-        "*HOST :computer:*",
+        "*:brain: MODEL*",
+        "*:file_folder: DATA*",
+        "*:gear: TRAINING*",
+        "*:computer: HOST*",
     ]
     assert posts[4].kwargs["text"].startswith(":bar_chart: running  |  0%  |  ")
     setup = client.chat_update.call_args.kwargs
@@ -467,7 +603,7 @@ def test_web_client_posts_parent(tmp_path, monkeypatch):
     client = created["client"]
     assert isinstance(client, _Client)
     assert client.calls[0]["channel"] == "C1"
-    assert str(client.calls[0]["text"]).startswith("WORKFLOW :robot_face:")
+    assert str(client.calls[0]["text"]).startswith("LAMBDA_TRAIN")
     assert "thread_ts" not in client.calls[0]
     assert client.calls[1]["thread_ts"] == "1.1"
 
@@ -487,6 +623,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
         {"ts": "1710000000.000130", "channel": "C1"},
         {"ts": "1710000000.000140", "channel": "C1"},
         {"ts": "1710000000.000200", "channel": "C1"},
+        {"ts": "1710000000.000210", "channel": "C1"},
     ]
     client.files_upload_v2.side_effect = [
         {"files": [{"id": "F1"}]},
@@ -499,7 +636,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     monitor.start(0)
 
     posts = client.chat_postMessage.call_args_list
-    assert len(posts) == 7
+    assert len(posts) == 8
     assert "thread_ts" not in posts[0].kwargs
     assert posts[1].kwargs["text"].startswith(":large_green_circle: setup passed")
     assert posts[6].kwargs["text"].startswith(":bar_chart: running")
@@ -509,7 +646,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     assert client.chat_update.call_count == 0
 
     monitor.log_scalars({"eval_loss": 0.8}, step=2, mode="eval")
-    assert client.chat_postMessage.call_count == 7
+    assert client.chat_postMessage.call_count == 8
     first = client.chat_update.call_args.kwargs
     assert first["ts"] == "1710000000.000200"
     assert first["channel"] == "C1"
@@ -517,6 +654,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     assert first["text"].startswith(":bar_chart: running  |  0%  |  ")
     assert "train_loss" not in first["text"]
     assert "eval_loss" not in first["text"]
+    assert [block["type"] for block in first["blocks"]] == ["section", "image"]
     image = next(block for block in first["blocks"] if block["type"] == "image")
     assert image["alt_text"] == "loss"
     assert image["slack_file"] == {"id": "F1"}
@@ -529,15 +667,17 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     assert second["ts"] == "1710000000.000200"
     assert second["text"].startswith(":bar_chart: running  |  0%  |  ")
     assert "test_loss" not in second["text"]
+    assert [block["type"] for block in second["blocks"]] == ["section", "image"]
     image = next(block for block in second["blocks"] if block["type"] == "image")
     assert image["slack_file"] == {"id": "F2"}
     client.files_delete.assert_called_once_with(file="F1")
 
     monitor.finish(3)
-    assert client.chat_postMessage.call_count == 7
+    assert client.chat_postMessage.call_count == 8
     finished = client.chat_update.call_args.kwargs
     assert finished["ts"] == "1710000000.000200"
     assert finished["text"].startswith(":bar_chart: finished  |  0%  |  ")
+    assert [block["type"] for block in finished["blocks"]] == ["section", "image"]
     assert "train_loss" not in finished["text"]
     assert "Training" not in finished["text"]
     client.files_delete.assert_any_call(file="F2")

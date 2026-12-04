@@ -16,9 +16,14 @@
 """Slack-thread and TensorBoard monitor for offline training.
 
 The parent Slack message is the run title plus the user's inputs, and it is not
-edited. The first thread reply is the setup status. The instance updates that
-reply until training starts, including the error when setup fails.
-Model, data, training, and host config follow it. The last thread reply is the
+edited. When ``SLACK_MENTION`` is set, that mention is the title suffix and the
+only mention in the thread. The first thread reply is the setup status. The
+instance updates that reply until training starts, including the error when
+setup fails. A crash after setup has passed is a separate thread reply. None
+of the thread replies mention the dispatcher.
+Model, data, training, and host config follow it. A divider precedes the model
+title and another follows the host table, so those four replies are the run's
+params, refs, and shortcuts. The last thread reply is the
 training status, ``icon status  |  progress  |  elapsed``, updated in place, and
 it carries the loss plot. Train and test losses are also written as TensorBoard
 scalars under ``{output_dir}/tensorboard``. The event file is written without
@@ -50,6 +55,7 @@ SLACK_TOKEN_ENV = "SLACK_BOT_TOKEN"  # nosec B105 - env var name, not a secret
 SLACK_CHANNEL_ENV = "SLACK_CHANNEL"
 SLACK_THREAD_ENV = "SLACK_THREAD_TS"
 SLACK_SETUP_ENV = "SLACK_SETUP_TS"
+SLACK_MENTION_ENV = "SLACK_MENTION"
 # Written when training has started, so a later process crash does not mark setup failed.
 SETUP_SENTINEL_ENV = "LAMBDA_SETUP_SENTINEL"
 THREAD_FILENAME = "slack_thread.json"
@@ -74,6 +80,7 @@ _LossSeries = list[tuple[int, float]]
 MonitorRow = tuple[str, str] | tuple[str, str, str] | tuple[str, str, str, str]
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _GITHUB_REPO = "https://github.com/kinetic-auto/lerobot"
+_SLACK_MENTION = re.compile(r"^<@[UW][A-Z0-9]+>$")
 
 
 def resolved_git_ref() -> str | None:
@@ -171,6 +178,19 @@ def _link_table_cell(url: str, text: str) -> dict[str, Any]:
     }
 
 
+def _code_table_cell(text: str) -> dict[str, Any]:
+    """A monospace code block. Used for the tmux attach command."""
+    return {
+        "type": "rich_text",
+        "elements": [
+            {
+                "type": "rich_text_preformatted",
+                "elements": [{"type": "text", "text": str(text)[:_TABLE_CELL_LIMIT]}],
+            }
+        ],
+    }
+
+
 def _value_table_cell(value: str, url: str | None) -> dict[str, Any]:
     """Plain text, or one link when the value is ``s3://`` or ``url`` is set."""
     if url:
@@ -188,7 +208,8 @@ def _kv_table_block(rows: list[MonitorRow]) -> dict[str, Any] | None:
     for row in rows:
         key, value, url, key_url = _row_parts(row)
         key_cell = _link_table_cell(key_url, key) if key_url else _raw_table_cell(key)
-        table_rows.append([key_cell, _value_table_cell(value, url)])
+        value_cell = _code_table_cell(value) if key == "tmux" else _value_table_cell(value, url)
+        table_rows.append([key_cell, value_cell])
     return {
         "type": "table",
         "column_settings": [{"is_wrapped": True}, {"is_wrapped": True}],
@@ -231,7 +252,6 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
         ]
         data["split"] = ", ".join(parts)
 
-    run_dir = published_run_dir(cfg)
     training: dict[str, str] = {
         "batch_size": str(cfg.batch_size),
         "steps": str(cfg.steps),
@@ -239,7 +259,6 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
         "log_freq": str(cfg.log_freq),
         "save_freq": str(cfg.save_freq),
         "mixed_precision": str(cfg.accelerator.mixed_precision),
-        "s3": _s3_output_uri(run_dir),
     }
     return {"model": model, "data": data, "training": training, "host": _host_fields()}
 
@@ -247,18 +266,16 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
 def _host_fields() -> dict[str, str]:
     """Machine that is training. Empty discovered values are omitted.
 
-    A Lambda run reports the guest hostname, public IP, and the supertower
-    tmux attach command passed into the container. It does not use the
+    A Lambda run reports ``ubuntu@<ip>`` and the supertower tmux attach
+    command passed into the container. The guest hostname is the same address
+    as the public IP, so it is not a separate row. This does not use the
     container id from ``socket.gethostname``.
     """
     host: dict[str, str] = {}
     if os.environ.get("LAMBDA_GPUS", "").strip():
-        hostname = os.environ.get("LAMBDA_HOSTNAME", "").strip()
         ip = os.environ.get("LAMBDA_IP", "").strip()
-        if hostname:
-            host["hostname"] = hostname
         if ip:
-            host["ip"] = ip
+            host["ssh"] = f"ubuntu@{ip}"
         tmux_cmd = os.environ.get("LAMBDA_TMUX_CMD", "").strip()
         if tmux_cmd:
             host["tmux"] = tmux_cmd
@@ -267,7 +284,6 @@ def _host_fields() -> dict[str, str]:
     for env_name, label in (
         ("LAMBDA_REGION", "region"),
         ("LAMBDA_GPU_MODEL", "gpu_model"),
-        ("LAMBDA_GPUS", "gpus"),
     ):
         value = os.environ.get(env_name, "").strip()
         if value:
@@ -276,7 +292,7 @@ def _host_fields() -> dict[str, str]:
 
 
 def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
-    """Flat key/value view of the config sections. ``s3`` is still the URI."""
+    """Flat key/value view of the config sections."""
     rows: list[tuple[str, str]] = []
     for fields in metadata_sections(cfg).values():
         rows.extend(fields.items())
@@ -286,14 +302,16 @@ def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
 def _workflow_heading() -> tuple[str, str]:
     """Plain title and the heading ``_heading_block`` bolds.
 
-    ``WORKFLOW`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is set.
-    The icon stays after the word.
+    ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is set.
+    ``SLACK_MENTION`` follows the word and is the only mention in the thread.
     """
-    plain = "WORKFLOW :robot_face:"
+    mention = slack_mention()
+    suffix = f" {mention}" if mention else ""
+    title = f"LAMBDA_TRAIN{suffix}"
     url = os.environ.get("LAMBDA_WORKFLOW_URL", "").strip()
     if not url:
-        return plain, plain
-    return f"{plain} {url}", f"<{url}|WORKFLOW> :robot_face:"
+        return title, title
+    return f"{title} {url}", f"<{url}|LAMBDA_TRAIN>{suffix}"
 
 
 def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
@@ -319,6 +337,14 @@ def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
     return ("ref", value, value_url, key_url)
 
 
+def slack_mention() -> str:
+    """``<@U…>`` from ``SLACK_MENTION``, or empty when it is missing or invalid."""
+    raw = os.environ.get(SLACK_MENTION_ENV, "").strip()
+    if _SLACK_MENTION.fullmatch(raw):
+        return raw
+    return ""
+
+
 def build_inputs_message(
     *,
     dataset: str,
@@ -331,12 +357,13 @@ def build_inputs_message(
 
     ``dataset`` is linked when it is an ``s3://`` URI. A branch ``ref`` value
     links to the branch on GitHub; the key links to the resolved commit when
-    known. ``WORKFLOW`` links to the Actions job when ``LAMBDA_WORKFLOW_URL``
-    is set.
+    known. ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL``
+    is set. ``SLACK_MENTION`` is the title suffix. Thread replies do not
+    repeat it.
     """
     plain, heading = _workflow_heading()
     fields: list[MonitorRow] = [
-        ("dataset", dataset),
+        ("ds", dataset),
         git_ref_row(git_ref, git_sha),
         ("gpus", gpus),
         ("config", config),
@@ -364,7 +391,7 @@ def build_setup_status_message(status: str, detail: str) -> tuple[str, list[dict
     ``failed`` is the error state and uses a red circle. Every other status is
     no error and uses a green circle. ``detail`` is the current step, or the
     error text when setup fails. This reply is not the training progress line
-    and does not carry the loss plot.
+    and does not carry the loss plot or the dispatcher mention.
     """
     text = detail.strip()
     if len(text) > 1500:
@@ -383,7 +410,7 @@ def build_kv_message(icon_key: str, fields: dict[str, str]) -> tuple[str, list[d
     An ``s3://`` value becomes the single console link. The monitor reply is
     ``build_monitor_message`` instead of this table.
     """
-    heading = f"{icon_key.upper()} {SECTION_ICONS[icon_key]}"
+    heading = f"{SECTION_ICONS[icon_key]} {icon_key.upper()}"
     lines = [heading, *[f"{key}: {value}" for key, value in fields.items()]]
     blocks: list[dict[str, Any]] = [_heading_block(heading)]
     table = _kv_table_block(list(fields.items()))
@@ -422,13 +449,43 @@ def format_progress(step: int, total: int) -> str:
     return f"{min(max(percent, 0), 100)}%"
 
 
+def models_button_block(cfg: TrainPipelineConfig) -> dict[str, Any]:
+    """One link button, posted once below the progress reply. Label is ``models``."""
+    url = _s3_console_url(_s3_output_uri(published_run_dir(cfg)))
+    return {
+        "type": "actions",
+        "elements": [
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "models"},
+                "url": url[:3000],
+            }
+        ],
+    }
+
+
 def build_monitor_message(status: str, progress: str, elapsed: str) -> tuple[str, list[dict[str, Any]]]:
     """One line: ``:bar_chart: status  |  progress  |  elapsed``.
 
     Visit alerts use the same join for a title plus two fields. This line
-    replaces the monitor key/value table.
+    replaces the monitor key/value table and does not mention the dispatcher.
     """
     line = _TITLE_SEP.join([f"{SECTION_ICONS['monitor']} {status}", progress, elapsed])
+    return line, [_heading_block(line)]
+
+
+def build_training_failed_message(detail: str) -> tuple[str, list[dict[str, Any]]]:
+    """Thread reply when training crashes after setup has passed.
+
+    The setup line stays ``passed``. This reply does not mention the dispatcher.
+    """
+    text = detail.strip()
+    if len(text) > 1500:
+        text = text[:1499] + "…"
+    parts = [":red_circle: training failed"]
+    if text:
+        parts.append(text)
+    line = _TITLE_SEP.join(parts)
     return line, [_heading_block(line)]
 
 
@@ -767,11 +824,27 @@ class TrainMonitor:
         logger.info("Slack thread %s in %s", self.thread_ts, self.channel)
 
     def _post_config_replies(self) -> None:
-        for icon_key, fields in metadata_sections(self.cfg).items():
+        sections = list(metadata_sections(self.cfg).items())
+        last = len(sections) - 1
+        for index, (icon_key, fields) in enumerate(sections):
             if not self.thread_ts:
                 return
             fallback, blocks = build_kv_message(icon_key, fields)
+            if index == 0:
+                blocks.insert(0, {"type": "divider"})
+                fallback = f"---\n{fallback}"
+            if index == last:
+                blocks.append({"type": "divider"})
+                fallback = f"{fallback}\n---"
             self._post(fallback, blocks, thread_ts=self.thread_ts)
+
+    def _post_models_button(self) -> None:
+        """One thread reply under the progress message. Later graph updates do not touch it."""
+        if not self.thread_ts:
+            return
+        button = models_button_block(self.cfg)
+        url = button["elements"][0]["url"]
+        self._post(f"models: {url}", [button], thread_ts=self.thread_ts)
 
     def _post_progress(self, fallback: str, blocks: list[dict[str, Any]]) -> None:
         if not self.thread_ts:
@@ -785,6 +858,7 @@ class TrainMonitor:
             return
         self.progress_ts = str(progress_ts)
         self._write_thread()
+        self._post_models_button()
 
     def _update_reply(self, fallback: str, blocks: list[dict[str, Any]]) -> None:
         if not self.progress_ts:

@@ -1,0 +1,106 @@
+# Build the rented-box training image and push it to ECR.
+#
+# Training bind-mounts src/ over /lerobot/src (docker/docker-compose.train.yml).
+# This workflow is only required when dependencies change (pyproject, apt,
+# Dockerfile), not for Python source edits.
+#
+# Runs on supertower's dockerd so BuildKit reuses the cache that produced
+# kinetic-lerobot:latest. Do not start a fresh buildx builder.
+# The host Docker credential helper authenticates to ECR. This job does not log in.
+# Leave ref empty to build the branch selected in Use workflow from, at the
+# HEAD from when the run was started. A ref input checks out that branch or SHA.
+# tag is any Docker tag except latest. push_latest is the only way to move :latest.
+# An existing tag is left in place.
+
+name: (Manual) Build Train Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or full SHA. Empty uses the Use workflow from branch, at its HEAD.
+        type: string
+        required: false
+        default: ""
+      tag:
+        description: ECR tag to publish. Any Docker tag except latest.
+        type: string
+        required: true
+      push_latest:
+        description: Also push this build as latest
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and push
+    runs-on: [self-hosted, X64, supertower]
+    steps:
+      - name: Checkout ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Build and push
+        env:
+          TAG: ${{ inputs.tag }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
+        run: |
+          set -euo pipefail
+          ECR_REGISTRY="793453186550.dkr.ecr.us-west-1.amazonaws.com"
+          ECR_REPOSITORY="kinetic-lerobot"
+          ECR_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+          AWS_REGION="us-west-1"
+
+          if [[ -z "${TAG}" || "${TAG}" == "latest" ]]; then
+            echo "error: tag must be a Docker tag other than latest, got '${TAG}'" >&2
+            exit 1
+          fi
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "error: tag must be a Docker tag, got '${TAG}'" >&2
+            exit 1
+          fi
+
+          describe_out="$(mktemp)"
+          trap 'rm -f "${describe_out}"' EXIT
+          if aws ecr describe-images \
+              --region "${AWS_REGION}" \
+              --repository-name "${ECR_REPOSITORY}" \
+              --image-ids "imageTag=${TAG}" \
+              >"${describe_out}" 2>&1; then
+            echo "error: tag ${TAG} already exists; only latest can be overwritten" >&2
+            exit 1
+          fi
+          if ! grep -q 'ImageNotFoundException' "${describe_out}"; then
+            cat "${describe_out}" >&2
+            echo "error: could not check whether ${TAG} exists" >&2
+            exit 1
+          fi
+
+          build_args=(
+            --platform linux/amd64
+            -f docker/Dockerfile.train
+            -t "${ECR_REPO}:${TAG}"
+          )
+          if docker image inspect "${ECR_REPO}:latest" >/dev/null 2>&1; then
+            build_args+=(--cache-from "${ECR_REPO}:latest")
+            echo "cache-from ${ECR_REPO}:latest"
+          fi
+          if [[ "${PUSH_LATEST}" == "true" ]]; then
+            build_args+=(-t "${ECR_REPO}:latest")
+          fi
+
+          echo "Building ${ECR_REPO}:${TAG}"
+          DOCKER_BUILDKIT=1 docker build "${build_args[@]}" .
+          docker push "${ECR_REPO}:${TAG}"
+          if [[ "${PUSH_LATEST}" == "true" ]]; then
+            docker push "${ECR_REPO}:latest"
+            echo "Pushed ${ECR_REPO}:${TAG} and ${ECR_REPO}:latest"
+          else
+            echo "Pushed ${ECR_REPO}:${TAG}"
+          fi

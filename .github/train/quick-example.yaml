@@ -1,4 +1,4 @@
-# Short Lambda kinetic_act run. 5000 steps is 5% of example.yaml.
+# Short Lambda kinetic_act run. 1000 steps is 1% of example.yaml.
 # The dataset object comes from the workflow, not this file.
 model:
   backbone: resnet18
@@ -21,9 +21,9 @@ dataset:
     - observation.images.realsense_depth
 training:
   batch_size: 8
-  steps: 5000
-  save_freq: 10000
-  log_freq: 200
+  steps: 1000
+  save_freq: 100
+  log_freq: 50
   accelerator:
     mixed_precision: bf16
   monitor:

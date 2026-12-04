@@ -130,8 +130,10 @@ def test_quick_example_is_a_short_kinetic_act_run(monkeypatch):
 
     assert spec.cfg.policy is not None
     assert spec.cfg.policy.type == "kinetic_act"
-    assert spec.cfg.steps == 5_000
-    assert spec.cfg.steps == 100_000 // 20
+    assert spec.cfg.steps == 1_000
+    assert spec.cfg.steps == 100_000 // 100
+    assert spec.cfg.save_freq == 100
+    assert spec.cfg.log_freq == 50
 
 
 def test_validate_keeps_explicit_output_dir(monkeypatch, tmp_path: Path):

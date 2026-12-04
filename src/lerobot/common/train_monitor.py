@@ -252,7 +252,6 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
         ]
         data["split"] = ", ".join(parts)
 
-    run_dir = published_run_dir(cfg)
     training: dict[str, str] = {
         "batch_size": str(cfg.batch_size),
         "steps": str(cfg.steps),
@@ -260,7 +259,6 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
         "log_freq": str(cfg.log_freq),
         "save_freq": str(cfg.save_freq),
         "mixed_precision": str(cfg.accelerator.mixed_precision),
-        "s3": _s3_output_uri(run_dir),
     }
     return {"model": model, "data": data, "training": training, "host": _host_fields()}
 
@@ -294,7 +292,7 @@ def _host_fields() -> dict[str, str]:
 
 
 def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
-    """Flat key/value view of the config sections. ``s3`` is still the URI."""
+    """Flat key/value view of the config sections."""
     rows: list[tuple[str, str]] = []
     for fields in metadata_sections(cfg).values():
         rows.extend(fields.items())
@@ -449,6 +447,21 @@ def format_progress(step: int, total: int) -> str:
         return "0%"
     percent = round(100 * step / total)
     return f"{min(max(percent, 0), 100)}%"
+
+
+def models_button_block(cfg: TrainPipelineConfig) -> dict[str, Any]:
+    """One link button, posted once below the progress reply. Label is ``models``."""
+    url = _s3_console_url(_s3_output_uri(published_run_dir(cfg)))
+    return {
+        "type": "actions",
+        "elements": [
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "models"},
+                "url": url[:3000],
+            }
+        ],
+    }
 
 
 def build_monitor_message(status: str, progress: str, elapsed: str) -> tuple[str, list[dict[str, Any]]]:
@@ -825,6 +838,14 @@ class TrainMonitor:
                 fallback = f"{fallback}\n---"
             self._post(fallback, blocks, thread_ts=self.thread_ts)
 
+    def _post_models_button(self) -> None:
+        """One thread reply under the progress message. Later graph updates do not touch it."""
+        if not self.thread_ts:
+            return
+        button = models_button_block(self.cfg)
+        url = button["elements"][0]["url"]
+        self._post(f"models: {url}", [button], thread_ts=self.thread_ts)
+
     def _post_progress(self, fallback: str, blocks: list[dict[str, Any]]) -> None:
         if not self.thread_ts:
             return
@@ -837,6 +858,7 @@ class TrainMonitor:
             return
         self.progress_ts = str(progress_ts)
         self._write_thread()
+        self._post_models_button()
 
     def _update_reply(self, fallback: str, blocks: list[dict[str, Any]]) -> None:
         if not self.progress_ts:

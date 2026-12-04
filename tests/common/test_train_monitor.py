@@ -121,7 +121,7 @@ def test_metadata_rows_include_run_fields(tmp_path, monkeypatch):
     assert "output_dir" not in rows
     assert "tensorboard" not in rows
     assert "wandb" not in rows
-    assert rows["s3"] == "s3://lerobot-train-outputs/model_zoo/dataset/custom-job/"
+    assert "models" not in rows
     assert rows["hostname"] == "train-box"
     assert "sha" not in rows
     assert "region" not in rows
@@ -376,6 +376,7 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
         {"ts": "1710000000.000130", "channel": "C1"},
         {"ts": "1710000000.000140", "channel": "C1"},
         {"ts": "1710000000.000200", "channel": "C1"},
+        {"ts": "1710000000.000210", "channel": "C1"},
     ]
     monitor = TrainMonitor(cfg, client=client, writer=MagicMock())
 
@@ -423,15 +424,20 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     assert "dataset: user/dataset" not in posts[3].kwargs["text"]
     assert "hostname: train-box" in posts[5].kwargs["text"]
     assert "sha:" not in posts[5].kwargs["text"]
+    assert "models" not in training["text"]
     monitor_reply = posts[6].kwargs
     assert monitor_reply["thread_ts"] == "1710000000.000100"
     assert monitor_reply["text"].startswith(":bar_chart: running  |  0%  |  ")
     assert [block["type"] for block in monitor_reply["blocks"]] == ["section"]
-    s3_links = [url for url in _link_urls(training["blocks"]) if "s3.console.aws.amazon.com" in url]
-    assert s3_links == [
+    models = posts[7].kwargs
+    assert models["thread_ts"] == "1710000000.000100"
+    assert [block["type"] for block in models["blocks"]] == ["actions"]
+    button = models["blocks"][0]["elements"][0]
+    assert button["text"] == {"type": "plain_text", "text": "models"}
+    assert button["url"] == (
         "https://s3.console.aws.amazon.com/s3/buckets/lerobot-train-outputs"
         "?region=us-west-1&prefix=model_zoo/dataset/custom-job/"
-    ]
+    )
     saved = load_json(cfg.output_dir / "monitor" / "slack_thread.json")
     assert saved == {
         "thread_ts": "1710000000.000100",
@@ -455,6 +461,7 @@ def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, 
         {"ts": "1710000000.000130", "channel": "C1"},
         {"ts": "1710000000.000140", "channel": "C1"},
         {"ts": "1710000000.000200", "channel": "C1"},
+        {"ts": "1710000000.000210", "channel": "C1"},
     ]
     client.chat_update.return_value = {"ok": True, "ts": "1710000000.000150", "channel": "C1"}
     monitor = TrainMonitor(cfg, client=client, writer=MagicMock())
@@ -462,7 +469,7 @@ def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, 
     monitor.start(0)
 
     posts = client.chat_postMessage.call_args_list
-    assert len(posts) == 5
+    assert len(posts) == 6
     sections = [post.kwargs for post in posts[:4]]
     assert sections[0]["blocks"][0] == {"type": "divider"}
     assert sections[-1]["blocks"][-1] == {"type": "divider"}
@@ -616,6 +623,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
         {"ts": "1710000000.000130", "channel": "C1"},
         {"ts": "1710000000.000140", "channel": "C1"},
         {"ts": "1710000000.000200", "channel": "C1"},
+        {"ts": "1710000000.000210", "channel": "C1"},
     ]
     client.files_upload_v2.side_effect = [
         {"files": [{"id": "F1"}]},
@@ -628,7 +636,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     monitor.start(0)
 
     posts = client.chat_postMessage.call_args_list
-    assert len(posts) == 7
+    assert len(posts) == 8
     assert "thread_ts" not in posts[0].kwargs
     assert posts[1].kwargs["text"].startswith(":large_green_circle: setup passed")
     assert posts[6].kwargs["text"].startswith(":bar_chart: running")
@@ -638,7 +646,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     assert client.chat_update.call_count == 0
 
     monitor.log_scalars({"eval_loss": 0.8}, step=2, mode="eval")
-    assert client.chat_postMessage.call_count == 7
+    assert client.chat_postMessage.call_count == 8
     first = client.chat_update.call_args.kwargs
     assert first["ts"] == "1710000000.000200"
     assert first["channel"] == "C1"
@@ -646,6 +654,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     assert first["text"].startswith(":bar_chart: running  |  0%  |  ")
     assert "train_loss" not in first["text"]
     assert "eval_loss" not in first["text"]
+    assert [block["type"] for block in first["blocks"]] == ["section", "image"]
     image = next(block for block in first["blocks"] if block["type"] == "image")
     assert image["alt_text"] == "loss"
     assert image["slack_file"] == {"id": "F1"}
@@ -658,15 +667,17 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     assert second["ts"] == "1710000000.000200"
     assert second["text"].startswith(":bar_chart: running  |  0%  |  ")
     assert "test_loss" not in second["text"]
+    assert [block["type"] for block in second["blocks"]] == ["section", "image"]
     image = next(block for block in second["blocks"] if block["type"] == "image")
     assert image["slack_file"] == {"id": "F2"}
     client.files_delete.assert_called_once_with(file="F1")
 
     monitor.finish(3)
-    assert client.chat_postMessage.call_count == 7
+    assert client.chat_postMessage.call_count == 8
     finished = client.chat_update.call_args.kwargs
     assert finished["ts"] == "1710000000.000200"
     assert finished["text"].startswith(":bar_chart: finished  |  0%  |  ")
+    assert [block["type"] for block in finished["blocks"]] == ["section", "image"]
     assert "train_loss" not in finished["text"]
     assert "Training" not in finished["text"]
     client.files_delete.assert_any_call(file="F2")

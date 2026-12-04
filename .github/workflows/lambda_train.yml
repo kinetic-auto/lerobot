@@ -92,6 +92,20 @@ jobs:
           echo "Resolved branch: ${BRANCH_NAME}"
           echo "Resolved sha: ${SHA}"
 
+      - name: Resolve dispatcher
+        id: dispatcher
+        env:
+          SLACK_MENTIONS_JSON: ${{ vars.SLACK_MENTIONS }}
+        run: |
+          set -euo pipefail
+          # Older training refs do not have the lookup script. Skip instead
+          # of failing the job that checked them out.
+          if [[ ! -x .github/scripts/slack_mention.sh ]]; then
+            echo "mention=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ./.github/scripts/slack_mention.sh lookup | tee -a "$GITHUB_OUTPUT"
+
       - name: Resolve instance
         id: instance
         env:
@@ -116,6 +130,20 @@ jobs:
             echo "region=${region}"
             echo "gpus=${GPUS}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Notify resolve failure
+        if: failure() && steps.instance.outcome == 'failure'
+        env:
+          SLACK_CHANNEL: C0CLNAGR3H8
+          SLACK_MENTION: ${{ steps.dispatcher.outputs.mention }}
+          GPUS: ${{ inputs.gpus }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! -x .github/scripts/slack_mention.sh ]]; then
+            exit 0
+          fi
+          ./.github/scripts/slack_mention.sh post-resolve-failure
 
       - name: Check dataset and yaml
         id: inputs
@@ -167,4 +195,5 @@ jobs:
           RESOLVED_REF: ${{ steps.ref.outputs.branch }}
           INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}
           REGION: ${{ steps.instance.outputs.region }}
+          SLACK_MENTION: ${{ steps.dispatcher.outputs.mention }}
         run: ./.github/scripts/detach_lambda_train.sh

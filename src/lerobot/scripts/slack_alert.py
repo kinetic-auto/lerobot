@@ -48,6 +48,7 @@ from lerobot.common.train_monitor import (
     SLACK_TOKEN_ENV,
     build_inputs_message,
     build_setup_status_message,
+    build_training_failed_message,
 )
 
 
@@ -94,6 +95,26 @@ def set_setup_status(
             {"channel": channel, "ts": status_ts, "text": text, "blocks": blocks},
         )
         return status_ts if response is not None else None
+    response = _api(
+        token,
+        "chat.postMessage",
+        {"channel": channel, "thread_ts": thread_ts, "text": text, "blocks": blocks},
+    )
+    if response is None:
+        return None
+    posted = str(response.get("ts") or "")
+    return posted or None
+
+
+def post_training_failed(
+    *,
+    thread_ts: str,
+    detail: str,
+    token: str,
+    channel: str,
+) -> str | None:
+    """Post one thread reply for a crash after setup passed. None when Slack skips."""
+    text, blocks = build_training_failed_message(detail)
     response = _api(
         token,
         "chat.postMessage",

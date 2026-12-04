@@ -333,10 +333,33 @@ def _setup_failure_detail(exc: BaseException) -> str:
 
 
 def _fail_setup_unless_passed(thread_ts: str, setup_ts: str, detail: str) -> None:
-    """Mark setup failed unless training already started and wrote the sentinel."""
+    """Mark setup failed unless training already started and wrote the sentinel.
+
+    After the sentinel, setup stays passed and one thread reply reports the
+    training failure. That reply is where the dispatcher is mentioned.
+    """
     if _setup_already_passed():
+        _notify_training_failed(thread_ts, detail)
         return
     _slack(thread_ts, setup_ts, "failed", detail)
+
+
+def _notify_training_failed(thread_ts: str, detail: str) -> None:
+    """Post the training-failed reply. Missing Slack config does not raise."""
+    if not thread_ts:
+        return
+    from lerobot.scripts.slack_alert import post_training_failed
+
+    token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+    channel = os.environ.get("SLACK_CHANNEL", "").strip()
+    if not token or not channel:
+        return
+    post_training_failed(
+        thread_ts=thread_ts,
+        detail=detail,
+        token=token,
+        channel=channel,
+    )
 
 
 def _sync_dataset(uri: str, root: Path) -> None:

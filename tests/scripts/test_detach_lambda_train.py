@@ -79,6 +79,7 @@ def test_detach_copies_the_job_and_starts_tmux_without_the_runner_id(tmp_path: P
             "CONFIG_NAME": "example.yaml",
             "RUNNER_TRACKING_ID": "track-1",
             "LAMBDA_CLOUD_API_KEY": _SECRET,
+            "SLACK_MENTION": "<@U09GFTPC15J>",
             "HOME": str(tmp_path / "home"),
         }
     )
@@ -112,6 +113,8 @@ def test_detach_copies_the_job_and_starts_tmux_without_the_runner_id(tmp_path: P
     assert "LAMBDA_TMUX_CMD=tmux -S " + str(socket) + " attach -t lerobot_example_99" in args
     assert "LEROBOT_SESSION_NAME=lerobot_example_99" in args
     assert any(item.startswith("LAMBDA_CLOUD_API_KEY=") for item in args)
+    assert "SLACK_MENTION=<@U09GFTPC15J>" in args
+    assert not any(item.startswith("LAMBDA_GITHUB_ACTOR=") for item in args)
     assert not any(item.startswith("RUNNER_TRACKING_ID=") for item in args)
     assert args[-1].startswith("unset RUNNER_TRACKING_ID;")
     assert "./.github/scripts/lambda_train.sh" in args[-1]

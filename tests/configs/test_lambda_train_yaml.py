@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import logging
 import subprocess
 import threading
@@ -251,6 +253,8 @@ def test_fail_setup_skips_when_sentinel_exists(monkeypatch, tmp_path: Path):
     sentinel = tmp_path / "setup_passed"
     sentinel.write_text("passed\n")
     monkeypatch.setenv("LAMBDA_SETUP_SENTINEL", str(sentinel))
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_CHANNEL", raising=False)
     calls: list[tuple[str, str, str, str]] = []
 
     def fake_slack(thread_ts, setup_ts, status, detail):
@@ -308,6 +312,75 @@ def test_accelerate_launch_failure_marks_setup_failed(monkeypatch, tmp_path: Pat
     assert ("running", "validating the dataset") in status_calls
     assert ("running", "starting training") in status_calls
     assert ("failed", "accelerate launch failed (1)") in status_calls
+
+
+def test_training_crash_after_setup_posts_a_thread_reply(monkeypatch, tmp_path: Path):
+    dataset_root = tmp_path / "datasets" / "set"
+    dataset_root.mkdir(parents=True)
+    (dataset_root / "meta").mkdir()
+    (dataset_root / "meta" / "info.json").write_text("{}")
+    sentinel = tmp_path / "setup_passed"
+    monkeypatch.setenv("LAMBDA_DATASET_S3", "s3://bucket/datasets/set/")
+    monkeypatch.setenv("LAMBDA_GPUS", "1")
+    monkeypatch.setenv("LAMBDA_CONFIG_NAME", "quick-example.yaml")
+    monkeypatch.setenv("LAMBDA_SETUP_SENTINEL", str(sentinel))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_CHANNEL", "C1")
+    monkeypatch.setenv("SLACK_MENTION", "<@U09GFTPC15J>")
+
+    status_calls: list[tuple[str, str]] = []
+    seen: dict[str, object] = {}
+
+    class Spec:
+        dataset_s3 = "s3://bucket/datasets/set/"
+
+        def __init__(self):
+            from types import SimpleNamespace
+
+            self.cfg = SimpleNamespace(
+                job_name="",
+                dataset=SimpleNamespace(root=str(dataset_root)),
+                dataset_name="set",
+                policy=SimpleNamespace(type="act"),
+            )
+
+    class _Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def fake_urlopen(request, timeout=0):
+        seen["body"] = json.loads(request.data.decode())
+        return _Response(b'{"ok": true, "ts": "1710000000.000300"}')
+
+    def fake_slack(thread_ts, setup_ts, status, detail):
+        status_calls.append((status, detail))
+        return setup_ts
+
+    def launch(_config_path, _gpus):
+        sentinel.write_text("passed\n")
+        raise RuntimeError("training crashed")
+
+    monkeypatch.setattr("lerobot.configs.lambda_train.load_lambda_train_spec", lambda _path: Spec())
+    monkeypatch.setattr("lerobot.configs.lambda_train._open_slack", lambda *_a, **_k: ("thread", "setup"))
+    monkeypatch.setattr("lerobot.configs.lambda_train._sync_dataset", lambda *_a, **_k: None)
+    monkeypatch.setattr("lerobot.configs.lambda_train._validate_dataset", lambda *_a, **_k: None)
+    monkeypatch.setattr("lerobot.configs.lambda_train._slack", fake_slack)
+    monkeypatch.setattr("lerobot.configs.lambda_train._launch_training", launch)
+    monkeypatch.setattr("lerobot.scripts.slack_alert.urllib.request.urlopen", fake_urlopen)
+
+    with pytest.raises(SystemExit, match="training crashed"):
+        _run_on_instance(str(tmp_path / "train.yaml"))
+
+    assert ("failed", "training crashed") not in status_calls
+    body = seen["body"]
+    assert isinstance(body, dict)
+    assert body["thread_ts"] == "thread"
+    assert body["channel"] == "C1"
+    assert body["text"] == ":red_circle: training failed  |  training crashed"
+    assert "<@" not in body["text"]
 
 
 def test_checkpoint_s3_uri_uses_the_step_name():

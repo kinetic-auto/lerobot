@@ -16,8 +16,11 @@
 """Slack-thread and TensorBoard monitor for offline training.
 
 The parent Slack message is the run title plus the user's inputs, and it is not
-edited. The first thread reply is the setup status. The instance updates that
-reply until training starts, including the error when setup fails.
+edited. When ``SLACK_MENTION`` is set, that mention is the title suffix and the
+only mention in the thread. The first thread reply is the setup status. The
+instance updates that reply until training starts, including the error when
+setup fails. A crash after setup has passed is a separate thread reply. None
+of the thread replies mention the dispatcher.
 Model, data, training, and host config follow it. The last thread reply is the
 training status, ``icon status  |  progress  |  elapsed``, updated in place, and
 it carries the loss plot. Train and test losses are also written as TensorBoard
@@ -50,6 +53,7 @@ SLACK_TOKEN_ENV = "SLACK_BOT_TOKEN"  # nosec B105 - env var name, not a secret
 SLACK_CHANNEL_ENV = "SLACK_CHANNEL"
 SLACK_THREAD_ENV = "SLACK_THREAD_TS"
 SLACK_SETUP_ENV = "SLACK_SETUP_TS"
+SLACK_MENTION_ENV = "SLACK_MENTION"
 # Written when training has started, so a later process crash does not mark setup failed.
 SETUP_SENTINEL_ENV = "LAMBDA_SETUP_SENTINEL"
 THREAD_FILENAME = "slack_thread.json"
@@ -74,6 +78,7 @@ _LossSeries = list[tuple[int, float]]
 MonitorRow = tuple[str, str] | tuple[str, str, str] | tuple[str, str, str, str]
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _GITHUB_REPO = "https://github.com/kinetic-auto/lerobot"
+_SLACK_MENTION = re.compile(r"^<@[UW][A-Z0-9]+>$")
 
 
 def resolved_git_ref() -> str | None:
@@ -286,14 +291,16 @@ def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
 def _workflow_heading() -> tuple[str, str]:
     """Plain title and the heading ``_heading_block`` bolds.
 
-    ``WORKFLOW`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is set.
-    The icon stays after the word.
+    ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is set.
+    ``SLACK_MENTION`` follows the word and is the only mention in the thread.
     """
-    plain = "WORKFLOW :robot_face:"
+    mention = slack_mention()
+    suffix = f" {mention}" if mention else ""
+    title = f"LAMBDA_TRAIN{suffix}"
     url = os.environ.get("LAMBDA_WORKFLOW_URL", "").strip()
     if not url:
-        return plain, plain
-    return f"{plain} {url}", f"<{url}|WORKFLOW> :robot_face:"
+        return title, title
+    return f"{title} {url}", f"<{url}|LAMBDA_TRAIN>{suffix}"
 
 
 def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
@@ -319,6 +326,14 @@ def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
     return ("ref", value, value_url, key_url)
 
 
+def slack_mention() -> str:
+    """``<@U…>`` from ``SLACK_MENTION``, or empty when it is missing or invalid."""
+    raw = os.environ.get(SLACK_MENTION_ENV, "").strip()
+    if _SLACK_MENTION.fullmatch(raw):
+        return raw
+    return ""
+
+
 def build_inputs_message(
     *,
     dataset: str,
@@ -331,8 +346,9 @@ def build_inputs_message(
 
     ``dataset`` is linked when it is an ``s3://`` URI. A branch ``ref`` value
     links to the branch on GitHub; the key links to the resolved commit when
-    known. ``WORKFLOW`` links to the Actions job when ``LAMBDA_WORKFLOW_URL``
-    is set.
+    known. ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL``
+    is set. ``SLACK_MENTION`` is the title suffix. Thread replies do not
+    repeat it.
     """
     plain, heading = _workflow_heading()
     fields: list[MonitorRow] = [
@@ -364,7 +380,7 @@ def build_setup_status_message(status: str, detail: str) -> tuple[str, list[dict
     ``failed`` is the error state and uses a red circle. Every other status is
     no error and uses a green circle. ``detail`` is the current step, or the
     error text when setup fails. This reply is not the training progress line
-    and does not carry the loss plot.
+    and does not carry the loss plot or the dispatcher mention.
     """
     text = detail.strip()
     if len(text) > 1500:
@@ -426,9 +442,24 @@ def build_monitor_message(status: str, progress: str, elapsed: str) -> tuple[str
     """One line: ``:bar_chart: status  |  progress  |  elapsed``.
 
     Visit alerts use the same join for a title plus two fields. This line
-    replaces the monitor key/value table.
+    replaces the monitor key/value table and does not mention the dispatcher.
     """
     line = _TITLE_SEP.join([f"{SECTION_ICONS['monitor']} {status}", progress, elapsed])
+    return line, [_heading_block(line)]
+
+
+def build_training_failed_message(detail: str) -> tuple[str, list[dict[str, Any]]]:
+    """Thread reply when training crashes after setup has passed.
+
+    The setup line stays ``passed``. This reply does not mention the dispatcher.
+    """
+    text = detail.strip()
+    if len(text) > 1500:
+        text = text[:1499] + "…"
+    parts = [":red_circle: training failed"]
+    if text:
+        parts.append(text)
+    line = _TITLE_SEP.join(parts)
     return line, [_heading_block(line)]
 
 

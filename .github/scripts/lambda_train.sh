@@ -15,6 +15,7 @@
 #   INSTANCE_TYPE  gpu_Nx_* from the resolve step
 #   REGION         region from the resolve step
 #   SLACK_BOT_TOKEN  forwarded into the container; the workflow does not post
+#   SLACK_MENTION    Slack mention for the parent title, or empty
 
 set -euo pipefail
 
@@ -86,7 +87,7 @@ on_instance() {
         -e LAMBDA_REGION -e LAMBDA_GPUS -e LAMBDA_GPU_MODEL -e LAMBDA_DATASET_S3 \
         -e LAMBDA_GIT_REF -e LAMBDA_GIT_SHA -e LAMBDA_RESOLVED_REF -e LAMBDA_CONFIG_NAME \
         -e LAMBDA_HOSTNAME -e LAMBDA_IP -e LAMBDA_WORKFLOW_URL -e LAMBDA_TMUX_CMD \
-        -e SLACK_BOT_TOKEN -e SLACK_CHANNEL \
+        -e SLACK_BOT_TOKEN -e SLACK_CHANNEL -e SLACK_MENTION \
         -e LAMBDA_SETUP_SENTINEL=/data/setup_passed \
         -w /lerobot \
         lerobot-train:latest \
@@ -179,7 +180,7 @@ scp "${SSH_OPTS[@]}" "${CONFIG_FILE}" "${SSH_USER}@${ip}:~/train.yaml"
 log "training on ${ip}"
 LAMBDA_WORKFLOW_URL="$(workflow_job_url)"
 ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
-    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") SRC_DIR=/home/ubuntu/train-src CONFIG_PATH=/home/ubuntu/train.yaml LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") bash -s -- --on-instance" \
+    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") SRC_DIR=/home/ubuntu/train-src CONFIG_PATH=/home/ubuntu/train.yaml LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") SLACK_MENTION=$(printf %q "${SLACK_MENTION:-}") bash -s -- --on-instance" \
     < "${BASH_SOURCE[0]}"
 
 log "terminating ${instance_id}"

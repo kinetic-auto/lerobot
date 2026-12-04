@@ -367,7 +367,7 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     assert parent["channel"] == "C1"
     assert "thread_ts" not in parent
     assert parent["text"].startswith("LAMBDA_TRAIN\n")
-    assert "dataset: user/dataset" in parent["text"]
+    assert "ds: user/dataset" in parent["text"]
     assert "ref: feat/tensorboard-training" in parent["text"]
     assert "gpus: 1" in parent["text"]
     assert "config: n/a" in parent["text"]

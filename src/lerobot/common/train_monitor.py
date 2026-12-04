@@ -352,7 +352,7 @@ def build_inputs_message(
     """
     plain, heading = _workflow_heading()
     fields: list[MonitorRow] = [
-        ("dataset", dataset),
+        ("ds", dataset),
         git_ref_row(git_ref, git_sha),
         ("gpus", gpus),
         ("config", config),

@@ -21,7 +21,9 @@ only mention in the thread. The first thread reply is the setup status. The
 instance updates that reply until training starts, including the error when
 setup fails. A crash after setup has passed is a separate thread reply. None
 of the thread replies mention the dispatcher.
-Model, data, training, and host config follow it. The last thread reply is the
+Model, data, training, and host config follow it. A divider precedes the model
+title and another follows the host table, so those four replies are the run's
+params, refs, and shortcuts. The last thread reply is the
 training status, ``icon status  |  progress  |  elapsed``, updated in place, and
 it carries the loss plot. Train and test losses are also written as TensorBoard
 scalars under ``{output_dir}/tensorboard``. The event file is written without
@@ -795,10 +797,18 @@ class TrainMonitor:
         logger.info("Slack thread %s in %s", self.thread_ts, self.channel)
 
     def _post_config_replies(self) -> None:
-        for icon_key, fields in metadata_sections(self.cfg).items():
+        sections = list(metadata_sections(self.cfg).items())
+        last = len(sections) - 1
+        for index, (icon_key, fields) in enumerate(sections):
             if not self.thread_ts:
                 return
             fallback, blocks = build_kv_message(icon_key, fields)
+            if index == 0:
+                blocks.insert(0, {"type": "divider"})
+                fallback = f"---\n{fallback}"
+            if index == last:
+                blocks.append({"type": "divider"})
+                fallback = f"{fallback}\n---"
             self._post(fallback, blocks, thread_ts=self.thread_ts)
 
     def _post_progress(self, fallback: str, blocks: list[dict[str, Any]]) -> None:

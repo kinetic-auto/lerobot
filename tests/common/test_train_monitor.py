@@ -379,16 +379,24 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     setup_reply = posts[1].kwargs
     assert setup_reply["thread_ts"] == "1710000000.000100"
     assert setup_reply["text"] == ":large_green_circle: setup passed  |  training started"
-    headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[2:6]]
+    model, data, training_post, host = (post.kwargs for post in posts[2:6])
+    assert model["blocks"][0] == {"type": "divider"}
+    assert model["text"].startswith("---\n")
+    headings = [
+        next(block["text"]["text"] for block in post["blocks"] if block.get("type") == "section")
+        for post in (model, data, training_post, host)
+    ]
     assert headings == [
         "*MODEL :brain:*",
         "*DATA :file_folder:*",
         "*TRAINING :gear:*",
         "*HOST :computer:*",
     ]
-    for post in posts[2:6]:
-        assert post.kwargs["thread_ts"] == "1710000000.000100"
-        assert post.kwargs["blocks"][1]["type"] == "table"
+    assert host["blocks"][-1] == {"type": "divider"}
+    assert host["text"].endswith("\n---")
+    for post in (model, data, training_post, host):
+        assert post["thread_ts"] == "1710000000.000100"
+        assert any(block.get("type") == "table" for block in post["blocks"])
     training = posts[4].kwargs
     assert "hostname" not in training["text"]
     assert "wandb" not in training["text"]
@@ -438,7 +446,13 @@ def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, 
 
     posts = client.chat_postMessage.call_args_list
     assert len(posts) == 5
-    headings = [post.kwargs["blocks"][0]["text"]["text"] for post in posts[:4]]
+    sections = [post.kwargs for post in posts[:4]]
+    assert sections[0]["blocks"][0] == {"type": "divider"}
+    assert sections[-1]["blocks"][-1] == {"type": "divider"}
+    headings = [
+        next(block["text"]["text"] for block in post["blocks"] if block.get("type") == "section")
+        for post in sections
+    ]
     assert headings == [
         "*MODEL :brain:*",
         "*DATA :file_folder:*",

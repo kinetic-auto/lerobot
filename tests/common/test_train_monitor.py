@@ -122,12 +122,14 @@ def test_lambda_host_fields_use_the_instance(tmp_path, monkeypatch):
     monkeypatch.setenv("LAMBDA_TMUX_CMD", "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99")
     rows = dict(metadata_rows(_config(tmp_path)))
 
-    assert rows["hostname"] == "lambda-box"
-    assert rows["ip"] == "203.0.113.10"
+    assert rows["ssh"] == "ubuntu@203.0.113.10"
+    assert "hostname" not in rows
+    assert "ip" not in rows
     assert rows["region"] == "us-west-1"
     assert rows["gpu_model"] == "gpu_1x_a10"
-    assert rows["gpus"] == "1"
+    assert "gpus" not in rows
     assert rows["tmux"] == "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
+    assert "lambda-box" not in rows.values()
     assert "container-id" not in rows.values()
 
 

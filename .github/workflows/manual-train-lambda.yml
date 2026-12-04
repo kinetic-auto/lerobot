@@ -5,7 +5,9 @@
 # The last step copies the checkout aside and starts lambda_train.sh in tmux,
 # then exits. A green job means the handoff started. Training, Slack, publish,
 # and instance termination continue in that session.
-# Dispatch chooses the dataset, the filename, and 1, 2, or 4 GPUs.
+# Dispatch chooses the dataset, the filename, the ECR image tag, and 1, 2, or 4 GPUs.
+# An empty image tag uses kinetic-lerobot:latest. The tag is checked in ECR
+# before handoff and is not pulled on this runner.
 # Leave ref empty to train the branch selected in Use workflow from, at the
 # HEAD from when the run was started. A ref input checks out that branch or SHA.
 # The published run is <YYMMDD-HHMMSS>_<yaml filename>, without the
@@ -45,6 +47,11 @@ on:
           - "1"
           - "2"
           - "4"
+      image_tag:
+        description: ECR tag of kinetic-lerobot. Empty uses latest.
+        type: string
+        required: false
+        default: ""
 
 permissions:
   actions: read
@@ -198,12 +205,31 @@ jobs:
             echo "dataset=${DATASET}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Resolve image
+        id: image
+        uses: mnmandahalf/check-ecr-image-exists@c9a6be33ba36ae629b96715819955f98fe8d81b0 # v0.1.5
+        with:
+          region: us-west-1
+          repository-name: kinetic-lerobot
+          image-tag: ${{ inputs.image_tag || 'latest' }}
+          access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      - name: Require image
+        if: steps.image.outputs.image-exists != '1'
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
+        run: |
+          echo "error: kinetic-lerobot:${IMAGE_TAG} is not in ECR" >&2
+          exit 1
+
       - name: Hand off train
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-west-1
+          IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
           CONFIG_NAME: ${{ steps.inputs.outputs.config_name }}
           CONFIG_PATH: ${{ steps.inputs.outputs.config_path }}
           DATASET_S3: ${{ steps.inputs.outputs.dataset }}

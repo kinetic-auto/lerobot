@@ -178,6 +178,19 @@ def _link_table_cell(url: str, text: str) -> dict[str, Any]:
     }
 
 
+def _code_table_cell(text: str) -> dict[str, Any]:
+    """A monospace code block. Used for the tmux attach command."""
+    return {
+        "type": "rich_text",
+        "elements": [
+            {
+                "type": "rich_text_preformatted",
+                "elements": [{"type": "text", "text": str(text)[:_TABLE_CELL_LIMIT]}],
+            }
+        ],
+    }
+
+
 def _value_table_cell(value: str, url: str | None) -> dict[str, Any]:
     """Plain text, or one link when the value is ``s3://`` or ``url`` is set."""
     if url:
@@ -195,7 +208,8 @@ def _kv_table_block(rows: list[MonitorRow]) -> dict[str, Any] | None:
     for row in rows:
         key, value, url, key_url = _row_parts(row)
         key_cell = _link_table_cell(key_url, key) if key_url else _raw_table_cell(key)
-        table_rows.append([key_cell, _value_table_cell(value, url)])
+        value_cell = _code_table_cell(value) if key == "tmux" else _value_table_cell(value, url)
+        table_rows.append([key_cell, value_cell])
     return {
         "type": "table",
         "column_settings": [{"is_wrapped": True}, {"is_wrapped": True}],
@@ -398,7 +412,7 @@ def build_kv_message(icon_key: str, fields: dict[str, str]) -> tuple[str, list[d
     An ``s3://`` value becomes the single console link. The monitor reply is
     ``build_monitor_message`` instead of this table.
     """
-    heading = f"{icon_key.upper()} {SECTION_ICONS[icon_key]}"
+    heading = f"{SECTION_ICONS[icon_key]} {icon_key.upper()}"
     lines = [heading, *[f"{key}: {value}" for key, value in fields.items()]]
     blocks: list[dict[str, Any]] = [_heading_block(heading)]
     table = _kv_table_block(list(fields.items()))

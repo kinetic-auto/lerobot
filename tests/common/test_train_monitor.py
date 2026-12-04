@@ -71,11 +71,28 @@ def _link_urls(blocks: object) -> list[str]:
     return urls
 
 
+def test_tmux_value_is_a_code_block():
+    command = "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
+    _text, blocks = build_kv_message("host", {"ssh": "ubuntu@203.0.113.10", "tmux": command})
+
+    rows = blocks[1]["rows"]
+    assert rows[0][1] == {"type": "raw_text", "text": "ubuntu@203.0.113.10"}
+    assert rows[1][1] == {
+        "type": "rich_text",
+        "elements": [
+            {
+                "type": "rich_text_preformatted",
+                "elements": [{"type": "text", "text": command}],
+            }
+        ],
+    }
+
+
 def test_kv_message_uses_the_section_icon():
     text, blocks = build_kv_message("model", {"policy": "act"})
 
-    assert text == "MODEL :brain:\npolicy: act"
-    assert blocks[0]["text"]["text"] == "*MODEL :brain:*"
+    assert text == ":brain: MODEL\npolicy: act"
+    assert blocks[0]["text"]["text"] == "*:brain: MODEL*"
     assert blocks[1]["type"] == "table"
 
 
@@ -387,10 +404,10 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
         for post in (model, data, training_post, host)
     ]
     assert headings == [
-        "*MODEL :brain:*",
-        "*DATA :file_folder:*",
-        "*TRAINING :gear:*",
-        "*HOST :computer:*",
+        "*:brain: MODEL*",
+        "*:file_folder: DATA*",
+        "*:gear: TRAINING*",
+        "*:computer: HOST*",
     ]
     assert host["blocks"][-1] == {"type": "divider"}
     assert host["text"].endswith("\n---")
@@ -454,10 +471,10 @@ def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, 
         for post in sections
     ]
     assert headings == [
-        "*MODEL :brain:*",
-        "*DATA :file_folder:*",
-        "*TRAINING :gear:*",
-        "*HOST :computer:*",
+        "*:brain: MODEL*",
+        "*:file_folder: DATA*",
+        "*:gear: TRAINING*",
+        "*:computer: HOST*",
     ]
     assert posts[4].kwargs["text"].startswith(":bar_chart: running  |  0%  |  ")
     setup = client.chat_update.call_args.kwargs

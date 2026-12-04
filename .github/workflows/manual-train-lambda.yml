@@ -18,7 +18,7 @@
 #   gh secret set SLACK_BOT_TOKEN --repo kinetic-auto/lerobot
 # SLACK_BOT_TOKEN is job environment for every train step.
 
-name: Lambda train
+name: (Manual) Train Lambda
 
 on:
   workflow_dispatch:

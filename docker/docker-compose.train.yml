@@ -1,5 +1,5 @@
 # GPU training compose for a rented box. The image is pulled from ECR.
-# docker/build-lerobot-train.sh publishes it. This file does not build.
+# .github/workflows/manual-build-train-image.yml publishes it. This file does not build.
 #
 # First run — create the writable host directories, otherwise Docker creates
 # them as root and the container (running as your uid) cannot write:
@@ -15,7 +15,7 @@
 #
 # Optional env overrides:
 #   DATA_ROOT      — host tree mounted at /data (default: /var/tmp/lerobot)
-#   IMAGE_TAG      — ECR tag to pull (default: latest). A date tag is YYYY_MM_DD.
+#   IMAGE_TAG      — ECR tag to pull (default: latest). Older date tags remain valid.
 #   SHM_SIZE       — /dev/shm size; DataLoader workers need well above the
 #                    64MB Docker default (default: 16gb)
 #   HOST_UID / HOST_GID — uid:gid the container runs as and that owns the output

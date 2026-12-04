@@ -6,6 +6,8 @@
 # then exits. A green job means the handoff started. Training, Slack, publish,
 # and instance termination continue in that session.
 # Dispatch chooses the dataset, the filename, and 1, 2, or 4 GPUs.
+# Leave ref empty to train the branch selected in Use workflow from, at the
+# HEAD from when the run was started. A ref input checks out that branch or SHA.
 # The published run is <YYMMDD-HHMMSS>_<yaml filename>, without the
 # directory or extension.
 #
@@ -22,10 +24,10 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch name or full SHA to check out
+        description: Branch or full SHA. Empty uses the Use workflow from branch, at its HEAD.
         type: string
-        required: true
-        default: feat/tensorboard-training
+        required: false
+        default: ""
       config:
         description: Train YAML filename only, with no directory
         type: string
@@ -59,32 +61,48 @@ jobs:
       - name: Checkout ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Resolve ref
         id: ref
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          WORKFLOW_REF: ${{ github.ref_name }}
+          WORKFLOW_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          # A branch checkout has a name. A SHA checkout is detached, so take
-          # the first remote branch that contains this commit.
-          BRANCH_NAME="$(git rev-parse --abbrev-ref HEAD)"
-          if [[ "${BRANCH_NAME}" == "HEAD" ]]; then
-            BRANCH_NAME="$(
-              git branch -r --contains HEAD \
-                --format='%(refname:short)' 2>/dev/null \
-              | sed 's|^origin/||' \
-              | grep -v '^HEAD' \
-              | head -1 \
-              || true
-            )"
+          if [[ -z "${INPUT_REF}" ]]; then
+            # Use workflow from. github.sha is that branch's HEAD when Run
+            # was clicked, so a later push does not change this job.
+            HEAD="$(git rev-parse HEAD)"
+            if [[ "${HEAD}" != "${WORKFLOW_SHA}" ]]; then
+              echo "error: checkout ${HEAD} is not ${WORKFLOW_REF} HEAD ${WORKFLOW_SHA}" >&2
+              exit 1
+            fi
+            BRANCH_NAME="${WORKFLOW_REF}"
+            SHA="${WORKFLOW_SHA}"
+          else
+            # A branch checkout has a name. A SHA checkout is detached, so take
+            # the first remote branch that contains this commit.
+            BRANCH_NAME="$(git rev-parse --abbrev-ref HEAD)"
+            if [[ "${BRANCH_NAME}" == "HEAD" ]]; then
+              BRANCH_NAME="$(
+                git branch -r --contains HEAD \
+                  --format='%(refname:short)' 2>/dev/null \
+                | sed 's|^origin/||' \
+                | grep -v '^HEAD' \
+                | head -1 \
+                || true
+              )"
+            fi
+            if [[ -z "${BRANCH_NAME}" ]]; then
+              echo "Error: Could not resolve a branch name for ref '${INPUT_REF}'. Ensure the SHA belongs to a remote branch." >&2
+              exit 1
+            fi
+            SHA="$(git rev-parse HEAD)"
           fi
-          if [[ -z "${BRANCH_NAME}" ]]; then
-            echo "Error: Could not resolve a branch name for ref '${{ inputs.ref }}'. Ensure the SHA belongs to a remote branch." >&2
-            exit 1
-          fi
-          SHA="$(git rev-parse HEAD)"
           {
             echo "branch=${BRANCH_NAME}"
             echo "sha=${SHA}"
@@ -190,7 +208,7 @@ jobs:
           CONFIG_PATH: ${{ steps.inputs.outputs.config_path }}
           DATASET_S3: ${{ steps.inputs.outputs.dataset }}
           GPUS: ${{ steps.instance.outputs.gpus }}
-          GIT_REF: ${{ inputs.ref }}
+          GIT_REF: ${{ inputs.ref || github.ref_name }}
           GIT_SHA: ${{ steps.ref.outputs.sha }}
           RESOLVED_REF: ${{ steps.ref.outputs.branch }}
           INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}

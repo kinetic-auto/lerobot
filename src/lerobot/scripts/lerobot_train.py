@@ -120,13 +120,17 @@ def _compute_validation_loss(
         policy.eval()
     loss_sum = 0.0
     sample_count = 0
-    with torch.no_grad(), accelerator.autocast():
+    # Preprocess outside autocast, same as the training step. SE(3) pose math writes back into a
+    # float32 clone, and bf16 autocast makes that write fail with a dtype mismatch.
+    with torch.no_grad():
         for batch in dataloader:
             batch_size = next(
                 (len(value) for value in batch.values() if isinstance(value, (torch.Tensor, list, tuple))),
                 1,
             )
-            loss, _ = policy(preprocess_batch(batch))
+            batch = preprocess_batch(batch)
+            with accelerator.autocast():
+                loss, _ = policy(batch)
             batch_losses = loss.detach().repeat(batch_size)
             gathered_losses = accelerator.gather_for_metrics(batch_losses)
             loss_sum += gathered_losses.sum().item()

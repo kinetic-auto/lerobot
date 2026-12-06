@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from lerobot.model.cartesian_quantities import FramePoseRot6D, FrameWrench
+from lerobot.processor.relative_features import to_se3_relative_features
 from lerobot.processor.relative_pose import (
     convert_absolute_poses_to_relative_poses,
     convert_matrix_to_rotation_6d,
@@ -50,6 +51,19 @@ def rotation_matrix_about_x_axis(angle: float) -> np.ndarray:
 def build_pose_vector(translation: list[float], rotation: np.ndarray) -> torch.Tensor:
     vector = FramePoseRot6D(translation=np.asarray(translation), rotation=rotation).to_vector()
     return torch.tensor(vector, dtype=torch.float64)
+
+
+def test_se3_relative_features_keep_float32_under_cuda_autocast():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required to exercise bf16 autocast")
+    torch.manual_seed(0)
+    features = torch.randn(2, 3, 9, device="cuda")
+    features[..., 3] = 1.0
+    features[..., 7] = 1.0
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        relative = to_se3_relative_features(features, features[:, 0], [True] * 9, list(range(9)))
+    assert relative.dtype == torch.float32
+    assert torch.isfinite(relative).all()
 
 
 def test_rotation_6d_conversions_match_the_frame_pose_rot6d_layout():

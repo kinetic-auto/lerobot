@@ -45,6 +45,36 @@ class _Policy(torch.nn.Module):
         return batch["loss"].float().mean(), {}
 
 
+def test_compute_validation_loss_preprocesses_outside_autocast():
+    accelerator = _Accelerator()
+    seen = []
+
+    class _Depth:
+        def __enter__(self):
+            accelerator.depth += 1
+            return self
+
+        def __exit__(self, *_args):
+            accelerator.depth -= 1
+
+    accelerator.depth = 0
+    accelerator.autocast = lambda: _Depth()
+
+    def preprocess(batch):
+        seen.append(("preprocess", accelerator.depth))
+        return batch
+
+    policy = _Policy()
+
+    def forward(batch):
+        seen.append(("forward", accelerator.depth))
+        return _Policy.forward(policy, batch)
+
+    policy.forward = forward
+    _compute_validation_loss(policy, [{"loss": torch.tensor([1.0])}], accelerator, preprocess)
+    assert seen == [("preprocess", 0), ("forward", 1)]
+
+
 def test_compute_validation_loss_means_batches_and_restores_train_mode():
     policy = _Policy()
     policy.train()

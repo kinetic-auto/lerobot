@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 from torch import Tensor
@@ -75,8 +75,11 @@ def to_se3_relative_features(
     relative_features = to_relative_features(
         features, reference_state, _mask_without_pose(mask, pose_indices)
     )
-    relative_features[..., pose_indices] = convert_absolute_poses_to_relative_poses(
-        features[..., pose_indices], _reference_pose_vectors(features, reference_state, pose_indices)
+    relative_features[..., pose_indices] = _poses_in_feature_dtype(
+        features,
+        lambda: convert_absolute_poses_to_relative_poses(
+            features[..., pose_indices], _reference_pose_vectors(features, reference_state, pose_indices)
+        ),
     )
     return relative_features
 
@@ -98,8 +101,11 @@ def to_se3_absolute_features(
     absolute_features = to_absolute_features(
         features, reference_state, _mask_without_pose(mask, pose_indices)
     )
-    absolute_features[..., pose_indices] = convert_relative_poses_to_absolute_poses(
-        features[..., pose_indices], _reference_pose_vectors(features, reference_state, pose_indices)
+    absolute_features[..., pose_indices] = _poses_in_feature_dtype(
+        features,
+        lambda: convert_relative_poses_to_absolute_poses(
+            features[..., pose_indices], _reference_pose_vectors(features, reference_state, pose_indices)
+        ),
     )
     return absolute_features
 
@@ -162,6 +168,16 @@ def _masked_reference_offset(
     if features.ndim == 3:
         reference_offset = reference_offset.unsqueeze(-2)
     return reference_offset, dimension_count
+
+
+def _poses_in_feature_dtype(features: Tensor, convert_poses: Callable[[], Tensor]) -> Tensor:
+    """Run the pose conversion in the feature dtype and return that dtype.
+
+    CUDA autocast turns the rigid-transform matmuls into bf16. The caller writes the result into a
+    clone of ``features``, and that index write rejects a dtype mismatch.
+    """
+    with torch.autocast(device_type=features.device.type, enabled=False):
+        return convert_poses().to(dtype=features.dtype)
 
 
 def _mask_without_pose(mask: Sequence[bool], pose_indices: Sequence[int]) -> list[bool]:

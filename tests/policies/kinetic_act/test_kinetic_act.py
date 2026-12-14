@@ -14,6 +14,7 @@
 
 from types import SimpleNamespace
 
+import einops
 import pytest
 import torch
 
@@ -40,11 +41,12 @@ from lerobot.processor import (
     RelativeActionsProcessorStep,
     RelativeStateHistoryProcessorStep,
 )
-from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
 
 CHUNK_SIZE = 8
 VALID_DEPTH_RANGE_METERS = (0.06, 2.0)
 STATE_DIM = 6
+ENV_STATE_DIM = 4
 ACTION_DIM = 6
 STAGE_CLASS_COUNT = 3
 IMAGE_HEIGHT = 64
@@ -759,6 +761,86 @@ def test_object_mask_tokens_are_the_current_step_of_the_camera():
         current_step_first_token_index, current_step_first_token_index + grid_token_count
     )
     assert encoder_tokens.shape[0] == 1 + HISTORY_LENGTH + 2 * HISTORY_LENGTH * grid_token_count
+
+
+@pytest.mark.parametrize("history_overrides", [{}, HISTORY_OVERRIDES])
+def test_encoder_inputs_are_the_whole_blocks_in_token_order(history_overrides):
+    batch_size = 2
+    history_length = history_overrides.get("state_history_length", 1)
+    policy = KineticACTPolicy(make_kinetic_act_config(**history_overrides)).eval()
+    policy_network = policy.model
+    batch = make_history_batch(batch_size) if history_overrides else make_inference_batch(batch_size)
+    batch = policy._add_camera_image_list(batch)
+    latent_sample = torch.randn(batch_size, policy.config.latent_dim)
+
+    with torch.no_grad():
+        encoder_tokens, encoder_position_embedding, _, _ = policy_network._build_encoder_inputs(
+            batch, latent_sample
+        )
+
+        # Expected blocks: latent, state history oldest first, then the first camera's history.
+        latent_token = policy_network.encoder_latent_input_proj(latent_sample)
+        state_history = batch[OBS_STATE].reshape(batch_size, history_length, STATE_DIM)
+        state_tokens = [
+            policy_network.encoder_robot_state_input_proj(state_history[:, step])
+            for step in range(history_length)
+        ]
+        first_camera_images = batch[OBS_IMAGES][0].reshape(
+            batch_size * history_length, 3, IMAGE_HEIGHT, IMAGE_WIDTH
+        )
+        first_camera_features = policy_network.encoder_img_feat_input_proj(
+            policy_network.backbone(first_camera_images)["feature_map"]
+        )
+        first_camera_tokens = einops.rearrange(
+            first_camera_features, "(b t) c h w -> (t h w) b c", t=history_length
+        )
+
+    grid_token_count = TOKEN_GRID_SHAPE[0] * TOKEN_GRID_SHAPE[1]
+    camera_token_count = history_length * grid_token_count
+    first_camera_token_index = 1 + history_length
+    encoder_token_count = first_camera_token_index + 2 * camera_token_count
+    torch.testing.assert_close(encoder_tokens[0], latent_token)
+    for step, state_token in enumerate(state_tokens):
+        torch.testing.assert_close(encoder_tokens[1 + step], state_token)
+    torch.testing.assert_close(
+        encoder_tokens[first_camera_token_index : first_camera_token_index + camera_token_count],
+        first_camera_tokens,
+    )
+    torch.testing.assert_close(
+        encoder_position_embedding[:first_camera_token_index],
+        policy_network.encoder_1d_feature_pos_embed.weight.unsqueeze(1),
+    )
+    assert tuple(encoder_tokens.shape) == (encoder_token_count, batch_size, policy.config.dim_model)
+    assert tuple(encoder_position_embedding.shape) == (encoder_token_count, 1, policy.config.dim_model)
+
+
+def test_environment_state_is_one_encoder_token_after_the_robot_state():
+    batch_size = 2
+    input_features = {
+        **make_input_features((RGB_CAMERA_KEY, DEPTH_CAMERA_KEY)),
+        OBS_ENV_STATE: PolicyFeature(type=FeatureType.ENV, shape=(ENV_STATE_DIM,)),
+    }
+    policy = KineticACTPolicy(make_kinetic_act_config(input_features=input_features)).eval()
+    batch = make_inference_batch(batch_size)
+    batch[OBS_ENV_STATE] = torch.randn(batch_size, ENV_STATE_DIM)
+    batch = policy._add_camera_image_list(batch)
+    latent_sample = torch.randn(batch_size, policy.config.latent_dim)
+
+    with torch.no_grad():
+        encoder_tokens, encoder_position_embedding, token_slice_per_camera, _ = (
+            policy.model._build_encoder_inputs(batch, latent_sample)
+        )
+        environment_state_token = policy.model.encoder_env_state_input_proj(batch[OBS_ENV_STATE])
+
+    # Latent, robot state and environment state come before the cameras.
+    grid_token_count = TOKEN_GRID_SHAPE[0] * TOKEN_GRID_SHAPE[1]
+    first_camera_token_index = 3
+    torch.testing.assert_close(encoder_tokens[2], environment_state_token)
+    assert token_slice_per_camera[RGB_CAMERA_KEY] == slice(
+        first_camera_token_index, first_camera_token_index + grid_token_count
+    )
+    assert encoder_tokens.shape[0] == first_camera_token_index + 2 * grid_token_count
+    assert encoder_position_embedding.shape[0] == encoder_tokens.shape[0]
 
 
 def test_attention_mask_projection_counts_the_history_tokens():

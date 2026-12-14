@@ -534,9 +534,10 @@ class KineticACT(ACT):
         Returns:
             tuple[Tensor, Tensor, dict[str, slice], dict[str, tuple[int, int]]]: Encoder tokens, position embedding, token slice per camera and token grid shape per camera.
         """
-        # Build the encoder tokens.
-        encoder_tokens = [self.encoder_latent_input_proj(latent_sample)]
-        encoder_position_embedding = list(self.encoder_1d_feature_pos_embed.weight.unsqueeze(1))
+        # Build the encoder token blocks, each (sequence, batch, dim).
+        encoder_token_blocks = [self.encoder_latent_input_proj(latent_sample).unsqueeze(0)]
+        encoder_position_embedding_blocks = [self.encoder_1d_feature_pos_embed.weight.unsqueeze(1)]
+        encoder_token_count = 1
 
         # Add the robot state, one token per history step.
         if self.config.robot_state_feature:
@@ -546,11 +547,14 @@ class KineticACT(ACT):
                 self.config.state_history_length,
                 OBS_STATE,
             )
-            encoder_tokens.extend(self.encoder_robot_state_input_proj(state_history).unbind(dim=1))
+            state_tokens = self.encoder_robot_state_input_proj(state_history).transpose(0, 1)
+            encoder_token_blocks.append(state_tokens)
+            encoder_token_count += state_tokens.shape[0]
 
         # Add the environment state.
         if self.config.env_state_feature:
-            encoder_tokens.append(self.encoder_env_state_input_proj(batch[OBS_ENV_STATE]))
+            encoder_token_blocks.append(self.encoder_env_state_input_proj(batch[OBS_ENV_STATE]).unsqueeze(0))
+            encoder_token_count += 1
 
         # Add the camera images.
         token_slice_per_camera: dict[str, slice] = {}
@@ -597,7 +601,7 @@ class KineticACT(ACT):
                 # The object mask supervises the tokens of the current step, the last block of the camera.
                 grid_height, grid_width = camera_features.shape[-2:]
                 grid_token_count = grid_height * grid_width
-                current_step_first_token_index = len(encoder_tokens) + (history_length - 1) * grid_token_count
+                current_step_first_token_index = encoder_token_count + (history_length - 1) * grid_token_count
                 token_slice_per_camera[camera_key] = slice(
                     current_step_first_token_index, current_step_first_token_index + grid_token_count
                 )
@@ -612,12 +616,13 @@ class KineticACT(ACT):
                 )
 
                 # Add the camera features
-                encoder_tokens.extend(list(camera_features))
-                encoder_position_embedding.extend(list(camera_position_embedding))
+                encoder_token_blocks.append(camera_features)
+                encoder_position_embedding_blocks.append(camera_position_embedding)
+                encoder_token_count += camera_features.shape[0]
 
         return (
-            torch.stack(encoder_tokens, dim=0),
-            torch.stack(encoder_position_embedding, dim=0),
+            torch.cat(encoder_token_blocks, dim=0),
+            torch.cat(encoder_position_embedding_blocks, dim=0),
             token_slice_per_camera,
             token_grid_shape_per_camera,
         )

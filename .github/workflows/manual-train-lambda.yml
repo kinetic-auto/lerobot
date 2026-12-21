@@ -5,7 +5,9 @@
 # The last step copies the checkout aside and starts lambda_train.sh in tmux,
 # then exits. A green job means the handoff started. Training, Slack, publish,
 # and instance termination continue in that session.
-# Dispatch chooses the dataset, the filename, the ECR image tag, and 1, 2, or 4 GPUs.
+# Dispatch chooses the dataset, the filename, the ECR image tag, and an instance
+# type from the dropdown. The region is the closest one to AWS us-west-1 that
+# has that type. A sold-out type stops the job and posts the types that are free.
 # An empty image tag uses kinetic-lerobot:latest. The tag is checked in ECR
 # before handoff and is not pulled on this runner.
 # Leave ref empty to train the branch selected in Use workflow from, at the
@@ -38,15 +40,13 @@ on:
         description: S3 URI to sync. Bucket and key, no folder layout required.
         type: string
         required: true
-      gpus:
-        description: GPU count. Resolves the cheapest available gpu_Nx_* pair.
+      instance_type:
+        description: Lambda instance type. The region is chosen at run time.
         type: choice
         required: true
-        default: "1"
         options:
-          - "1"
-          - "2"
-          - "4"
+          # Replaced from the catalog probe. Not a real Lambda type.
+          - probe-pending
       image_tag:
         description: ECR tag of kinetic-lerobot. Empty uses latest.
         type: string
@@ -135,25 +135,34 @@ jobs:
         id: instance
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
-          GPUS: ${{ inputs.gpus }}
+          INSTANCE_TYPE: ${{ inputs.instance_type }}
+          LAMBDA_AVAILABLE_TSV: ${{ runner.temp }}/lambda-available.tsv
         run: |
           set -euo pipefail
-          echo "resolve gpus=${GPUS}"
+          echo "resolve instance_type=${INSTANCE_TYPE}"
+          if [[ ! "${INSTANCE_TYPE}" =~ ^gpu_[124]x_[a-z0-9_]+$ ]]; then
+            echo "error: instance type must be gpu_1x_*, gpu_2x_*, or gpu_4x_*; got '${INSTANCE_TYPE}'" >&2
+            exit 1
+          fi
           resolve_out="$(mktemp)"
           trap 'rm -f "${resolve_out}"' EXIT
           ./.github/scripts/lambda_cloud.sh resolve \
-            --gpus "${GPUS}" \
-            --instance-type auto | tee "${resolve_out}"
+            --instance-type "${INSTANCE_TYPE}" | tee "${resolve_out}"
           instance_type="$(awk -F= '$1 == "instance_type" { print $2 }' "${resolve_out}" | tail -n 1)"
           region="$(awk -F= '$1 == "region" { print $2 }' "${resolve_out}" | tail -n 1)"
-          if [[ -z "${instance_type}" || -z "${region}" ]]; then
-            echo "error: resolve did not print instance_type and region" >&2
+          gpus="$(awk -F= '$1 == "gpus" { print $2 }' "${resolve_out}" | tail -n 1)"
+          if [[ -z "${instance_type}" || -z "${region}" || -z "${gpus}" ]]; then
+            echo "error: resolve did not print instance_type, region, and gpus" >&2
+            exit 1
+          fi
+          if [[ "${instance_type}" != "${INSTANCE_TYPE}" ]]; then
+            echo "error: resolve changed ${INSTANCE_TYPE} to ${instance_type}" >&2
             exit 1
           fi
           {
             echo "instance_type=${instance_type}"
             echo "region=${region}"
-            echo "gpus=${GPUS}"
+            echo "gpus=${gpus}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Notify resolve failure
@@ -161,7 +170,8 @@ jobs:
         env:
           SLACK_CHANNEL: C0CLNAGR3H8
           SLACK_MENTION: ${{ steps.dispatcher.outputs.mention }}
-          GPUS: ${{ inputs.gpus }}
+          INSTANCE_TYPE: ${{ inputs.instance_type }}
+          LAMBDA_AVAILABLE_TSV: ${{ runner.temp }}/lambda-available.tsv
           WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail

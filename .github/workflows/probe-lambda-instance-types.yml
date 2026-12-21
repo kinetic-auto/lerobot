@@ -1,0 +1,48 @@
+# List the gpu_1x, gpu_2x, and gpu_4x types Lambda currently offers.
+# Pushes to patch/instance-type-selection run this immediately. The names
+# are the Train Lambda instance_type dropdown. This does not launch a box.
+
+name: Probe Lambda instance types
+
+on:
+  push:
+    branches:
+      - patch/instance-type-selection
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: List offered GPU types
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: List offered types
+        env:
+          LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+          raw="$(mktemp)"
+          trap 'rm -f "${raw}"' EXIT
+          ./.github/scripts/lambda_cloud.sh list-types | tee "${raw}"
+          mapfile -t names < <(
+            awk -F '\t' '$1 ~ /^gpu_[124]x_[a-z0-9_]+$/ { print $1 }' "${raw}" \
+              | sort -V
+          )
+          {
+            echo "## Offered 1, 2, and 4 GPU types"
+            echo
+            if [[ ${#names[@]} -eq 0 ]]; then
+              echo "Lambda returned no gpu_1x_*, gpu_2x_*, or gpu_4x_* types."
+            else
+              echo '```yaml'
+              printf '          - %s\n' "${names[@]}"
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+          printf '%s\n' "${names[@]}"
+          [[ ${#names[@]} -gt 0 ]] || exit 1

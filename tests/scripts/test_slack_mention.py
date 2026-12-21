@@ -92,15 +92,21 @@ def test_lookup_bad_id_yields_an_empty_mention():
     assert _lookup("someone", {"someone": "not-a-slack-id"}) == ""
 
 
-def test_resolve_failure_posts_the_mention(tmp_path: Path):
+def _curl_stub(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     argv = tmp_path / "argv"
     stub = tmp_path / "curl"
     stub.write_text(
         "\n".join(
             [
                 "#!/bin/bash",
-                'printf "%s\\0" "$@" > "$CURL_ARGV"',
-                "printf '%s' '{\"ok\":true}'",
+                "prev=",
+                'for arg in "$@"; do',
+                '  if [[ "${prev}" == "-d" ]]; then',
+                '    printf "%s\\n" "${arg}" >> "$CURL_ARGV"',
+                "  fi",
+                '  prev="${arg}"',
+                "done",
+                "printf '%s' '{\"ok\":true,\"ts\":\"1700000000.000100\"}'",
                 "",
             ]
         )
@@ -111,47 +117,100 @@ def test_resolve_failure_posts_the_mention(tmp_path: Path):
     env["CURL_ARGV"] = str(argv)
     env["SLACK_BOT_TOKEN"] = "xoxb-test"
     env["SLACK_CHANNEL"] = "C0CLNAGR3H8"
-    env["SLACK_MENTION"] = "<@U05LNE35934>"
-    env["GPUS"] = "4"
+    env["INSTANCE_TYPE"] = "gpu_1x_a10"
     env["WORKFLOW_URL"] = "https://github.com/kinetic-auto/lerobot/actions/runs/1"
+    env.pop("SLACK_MENTION", None)
+    env.pop("LAMBDA_AVAILABLE_TSV", None)
+    env.pop("RUNNER_TEMP", None)
+    return argv, env
 
-    completed = subprocess.run(
+
+def _payloads(argv: Path) -> list[dict]:
+    return [json.loads(line) for line in argv.read_text().splitlines() if line]
+
+
+def _post(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [str(_SCRIPT), "post-resolve-failure"],
         check=False,
         capture_output=True,
         text=True,
         env=env,
     )
+
+
+def test_resolve_failure_posts_the_mention_and_available_types(tmp_path: Path):
+    argv, env = _curl_stub(tmp_path)
+    available = tmp_path / "available.tsv"
+    available.write_text(
+        "gpu_1x_a10\tA10 (24 GB)\t75\tus-west-1, us-east-1\n"
+        "gpu_2x_h100\tH100\t249\tus-west-1\n"
+    )
+    env["SLACK_MENTION"] = "<@U05LNE35934>"
+    env["LAMBDA_AVAILABLE_TSV"] = str(available)
+
+    completed = _post(env)
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "slack=posted"
-    args = [item.decode() for item in argv.read_bytes().split(b"\0") if item]
-    payload = json.loads(args[args.index("-d") + 1])
-    assert payload["channel"] == "C0CLNAGR3H8"
-    assert payload["text"] == (
-        "<@U05LNE35934> Lambda train did not start. No 4-GPU capacity. "
+    parent, thread = _payloads(argv)
+    assert parent["channel"] == "C0CLNAGR3H8"
+    assert parent["text"] == (
+        "<@U05LNE35934> :red_circle: Lambda train did not start  |  "
+        "no capacity for `gpu_1x_a10` "
         "https://github.com/kinetic-auto/lerobot/actions/runs/1"
     )
+    assert parent["blocks"][0]["text"]["text"].startswith("*:red_circle:")
+    assert "<@U05LNE35934>" in parent["blocks"][1]["text"]["text"]
+    assert "exited before a machine was launched" in parent["blocks"][1]["text"]["text"]
+    assert thread["thread_ts"] == "1700000000.000100"
+    assert thread["text"] == "Instance types with capacity"
+    rows = thread["blocks"][0]["rows"]
+    assert rows[0][0]["text"] == "Instance"
+    assert [cell["text"] for cell in rows[1]] == [
+        "gpu_1x_a10",
+        "A10 (24 GB)",
+        "$0.75/hr",
+        "us-west-1, us-east-1",
+    ]
+    assert rows[2][0]["text"] == "gpu_2x_h100"
+    assert rows[2][2]["text"] == "$2.49/hr"
 
 
-def test_resolve_failure_skips_without_a_mention(tmp_path: Path):
-    argv = tmp_path / "argv"
-    stub = tmp_path / "curl"
-    stub.write_text("#!/bin/bash\nprintf '%s\\0' \"$@\" > \"$CURL_ARGV\"\nprintf '%s' '{\"ok\":true}'\n")
-    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
-    env = os.environ.copy()
-    env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
-    env["CURL_ARGV"] = str(argv)
-    env["SLACK_BOT_TOKEN"] = "xoxb-test"
-    env.pop("SLACK_MENTION", None)
+def test_resolve_failure_posts_without_a_mention(tmp_path: Path):
+    argv, env = _curl_stub(tmp_path)
+    available = tmp_path / "available.tsv"
+    available.write_text("")
+    env["LAMBDA_AVAILABLE_TSV"] = str(available)
 
-    completed = subprocess.run(
-        [str(_SCRIPT), "post-resolve-failure"],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    completed = _post(env)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "slack=posted"
+    parent, thread = _payloads(argv)
+    assert not parent["text"].startswith("<@")
+    assert "no capacity for `gpu_1x_a10`" in parent["text"]
+    assert thread["text"] == "No 1, 2, or 4 GPU type has capacity."
+    assert "thread_ts" in thread
+
+
+def test_resolve_failure_says_when_the_capacity_list_is_missing(tmp_path: Path):
+    argv, env = _curl_stub(tmp_path)
+    env["LAMBDA_AVAILABLE_TSV"] = str(tmp_path / "missing.tsv")
+
+    completed = _post(env)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "slack=posted"
+    _parent, thread = _payloads(argv)
+    assert thread["text"] == "Capacity list was not written for this run."
+
+
+def test_resolve_failure_skips_without_a_token(tmp_path: Path):
+    argv, env = _curl_stub(tmp_path)
+    env.pop("SLACK_BOT_TOKEN")
+
+    completed = _post(env)
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "slack=skipped"

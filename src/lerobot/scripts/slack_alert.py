@@ -16,7 +16,9 @@
 """Post or update the Lambda train Slack parent without slack-sdk.
 
 The instance posts the parent as ``in progress`` and later edits that same
-message to ``done`` or ``error``. Missing ``SLACK_BOT_TOKEN`` or
+message's title to ``done`` or ``error``. The edit keeps the inputs table
+that was posted. It does not rebuild the message, and it does not touch a
+parent this process did not post. Missing ``SLACK_BOT_TOKEN`` or
 ``SLACK_CHANNEL`` prints ``slack=skipped`` and exits 0.
 
 Example:
@@ -24,8 +26,8 @@ Example:
 ```shell
 python -m lerobot.scripts.slack_alert post-inputs \\
   --dataset s3://bucket/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/ \\
-  --git-ref feat/tensorboard-training --git-sha <40-hex> --gpus 1 \\
-  --config act-chunk100.yaml
+  --git-ref feat/tensorboard-training --git-sha <40-hex> \\
+  --instance-type gpu_1x_a10 --config act-chunk100.yaml
 python -m lerobot.scripts.slack_alert update-status \\
   --message-ts 1710000000.000100 --status done
 ```
@@ -48,17 +50,22 @@ from lerobot.common.train_monitor import (
     STATUS_ERROR,
     STATUS_IN_PROGRESS,
     build_inputs_message,
+    replace_parent_heading,
 )
+
+# Parents posted by this process, keyed by message ts. A status edit uses this
+# copy and never rebuilds the inputs table from current arguments.
+_posted: dict[str, tuple[str, list[dict[str, Any]]]] = {}
 
 
 def post_inputs(
     *,
     dataset: str,
     git_ref: str,
-    gpus: str,
     config: str,
     token: str,
     channel: str,
+    instance_type: str = "",
     git_sha: str = "",
     status: str = STATUS_IN_PROGRESS,
     detail: str = "",
@@ -67,8 +74,8 @@ def post_inputs(
     text, blocks = build_inputs_message(
         dataset=dataset,
         git_ref=git_ref,
-        gpus=gpus,
         config=config,
+        instance_type=instance_type,
         git_sha=git_sha,
         status=status,
         detail=detail,
@@ -77,7 +84,10 @@ def post_inputs(
     if response is None:
         return None
     thread_ts = str(response.get("ts") or "")
-    return thread_ts or None
+    if not thread_ts:
+        return None
+    _posted[thread_ts] = (text, blocks)
+    return thread_ts
 
 
 def update_run_status(
@@ -85,30 +95,27 @@ def update_run_status(
     message_ts: str,
     status: str,
     detail: str,
-    dataset: str,
-    git_ref: str,
-    gpus: str,
-    config: str,
     token: str,
     channel: str,
-    git_sha: str = "",
 ) -> bool:
-    """Edit the parent message. False when Slack skips."""
-    text, blocks = build_inputs_message(
-        dataset=dataset,
-        git_ref=git_ref,
-        gpus=gpus,
-        config=config,
-        git_sha=git_sha,
-        status=status,
-        detail=detail,
-    )
+    """Edit the title of a parent this process posted. False when it cannot.
+
+    A missing record means this process did not post ``message_ts``. Nothing
+    is sent, so an older message is left as it is.
+    """
+    saved = _posted.get(message_ts)
+    if saved is None:
+        return False
+    text, blocks = replace_parent_heading(saved[0], saved[1], status, detail)
     response = _api(
         token,
         "chat.update",
         {"channel": channel, "ts": message_ts, "text": text, "blocks": blocks},
     )
-    return response is not None
+    if response is None:
+        return False
+    _posted[message_ts] = (text, blocks)
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -120,18 +127,13 @@ def main(argv: list[str] | None = None) -> int:
     post.add_argument("--dataset", required=True)
     post.add_argument("--git-ref", required=True)
     post.add_argument("--git-sha", default="")
-    post.add_argument("--gpus", required=True)
+    post.add_argument("--instance-type", default="")
     post.add_argument("--config", required=True)
 
     status = sub.add_parser("update-status")
     status.add_argument("--message-ts", required=True)
     status.add_argument("--status", required=True, choices=(STATUS_IN_PROGRESS, STATUS_DONE, STATUS_ERROR))
     status.add_argument("--detail", default="")
-    status.add_argument("--dataset", default="")
-    status.add_argument("--git-ref", default="")
-    status.add_argument("--git-sha", default="")
-    status.add_argument("--gpus", default="")
-    status.add_argument("--config", default="")
 
     args = parser.parse_args(argv)
     token = os.environ.get(SLACK_TOKEN_ENV, "").strip()
@@ -144,10 +146,10 @@ def main(argv: list[str] | None = None) -> int:
         thread_ts = post_inputs(
             dataset=args.dataset,
             git_ref=args.git_ref,
-            gpus=args.gpus,
             config=args.config,
             token=token,
             channel=channel,
+            instance_type=args.instance_type or os.environ.get("LAMBDA_GPU_MODEL", "").strip(),
             git_sha=args.git_sha,
         )
         if thread_ts:
@@ -159,13 +161,8 @@ def main(argv: list[str] | None = None) -> int:
         message_ts=args.message_ts,
         status=args.status,
         detail=args.detail,
-        dataset=args.dataset or os.environ.get("LAMBDA_DATASET_S3", "").strip() or "unknown",
-        git_ref=args.git_ref or os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown",
-        gpus=args.gpus or os.environ.get("LAMBDA_GPUS", "").strip() or "1",
-        config=args.config or os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or "n/a",
         token=token,
         channel=channel,
-        git_sha=args.git_sha or os.environ.get("LAMBDA_GIT_SHA", "").strip(),
     )
     if updated:
         print(f"message_ts={args.message_ts}")

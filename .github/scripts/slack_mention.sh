@@ -9,8 +9,9 @@
 #
 # post-resolve-failure
 #   Posts the early-exit alert when the selected instance type could not be
-#   resolved. The parent title is the error status. The dispatcher mention is
-#   the last block. One thread reply lists gpu_1x_*, gpu_2x_*, and gpu_4x_*
+#   resolved. The parent title is a red icon, LAMBDA_TRAIN, and the dispatcher
+#   mention. The capacity reason is the block under the title. One thread reply
+#   lists gpu_1x_*, gpu_2x_*, and gpu_4x_*
 #   types that still have capacity. Reads LAMBDA_AVAILABLE_TSV, or
 #   $RUNNER_TEMP/lambda-available.tsv. Skips when SLACK_BOT_TOKEN or the
 #   channel is missing. A missing dispatcher mention still posts. Slack
@@ -159,7 +160,7 @@ post_message() {
 }
 
 post_resolve_failure() {
-    local token channel mention instance url heading plain text blocks payload response ts thread
+    local token channel mention instance url heading plain text detail blocks payload response ts thread
     token="${SLACK_BOT_TOKEN:-}"
     channel="${SLACK_CHANNEL:-${CHANNEL_DEFAULT}}"
     mention="${SLACK_MENTION:-}"
@@ -175,26 +176,31 @@ post_resolve_failure() {
     if [[ -z "${instance}" ]]; then
         instance="the selected instance type"
     fi
-    plain=":red_circle: LAMBDA_TRAIN  |  error  |  no capacity for ${instance}"
-    text="${plain}"
+    detail="no capacity for ${instance}"
+    plain=":red_circle: LAMBDA_TRAIN"
     if [[ -n "${url}" ]]; then
-        text="${text} ${url}"
-        heading=":red_circle: <${url}|LAMBDA_TRAIN>  |  error  |  no capacity for ${instance}"
+        heading=":red_circle: <${url}|LAMBDA_TRAIN>"
     else
         heading="${plain}"
     fi
     if [[ -n "${mention}" ]]; then
-        text="${text} ${mention}"
+        heading="${heading} ${mention}"
+        plain="${plain} ${mention}"
     fi
+    text="${plain}"
+    if [[ -n "${url}" ]]; then
+        text="${text} ${url}"
+    fi
+    text="${text}"$'\n'"${detail}"
     blocks="$(
         jq -n \
             --arg heading "${heading}" \
-            --arg mention "${mention}" \
+            --arg detail "${detail}" \
             '
             def section($body): {type: "section", text: {type: "mrkdwn", text: $body}};
             [
                 section("*\($heading)*"),
-                (if $mention != "" then section($mention) else empty end)
+                section($detail)
             ]
             '
     )"

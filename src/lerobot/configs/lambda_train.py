@@ -243,7 +243,7 @@ def _run_on_instance(config_path: str) -> None:
     os.environ["LAMBDA_MODELS_S3"] = models_s3
     os.environ.setdefault("SLACK_CHANNEL", _SLACK_CHANNEL)
     gpus = os.environ.get("LAMBDA_GPUS", "1").strip()
-    thread_ts = _open_slack(spec.dataset_s3, gpus, config_name)
+    thread_ts = _open_slack(spec.dataset_s3, config_name)
 
     try:
         with _log_group("sync dataset"):
@@ -265,7 +265,7 @@ def _run_on_instance(config_path: str) -> None:
     _set_parent_status(thread_ts, "done", "")
 
 
-def _open_slack(dataset_s3: str, gpus: str, config_name: str) -> str:
+def _open_slack(dataset_s3: str, config_name: str) -> str:
     from lerobot.scripts.slack_alert import post_inputs
 
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
@@ -275,17 +275,17 @@ def _open_slack(dataset_s3: str, gpus: str, config_name: str) -> str:
     thread_ts = post_inputs(
         dataset=dataset_s3,
         git_ref=os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown",
-        gpus=gpus,
         config=config_name,
         token=token,
         channel=channel,
+        instance_type=os.environ.get("LAMBDA_GPU_MODEL", "").strip(),
         git_sha=os.environ.get("LAMBDA_GIT_SHA", "").strip(),
     )
     return thread_ts or ""
 
 
 def _set_parent_status(thread_ts: str, status: str, detail: str) -> None:
-    """Edit the parent title. Missing Slack config does not raise."""
+    """Edit the title of the parent this process posted. Missing Slack config does not raise."""
     if not thread_ts:
         return
     from lerobot.scripts.slack_alert import update_run_status
@@ -298,13 +298,8 @@ def _set_parent_status(thread_ts: str, status: str, detail: str) -> None:
         message_ts=thread_ts,
         status=status,
         detail=detail,
-        dataset=os.environ.get("LAMBDA_DATASET_S3", "").strip() or "unknown",
-        git_ref=os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown",
-        gpus=os.environ.get("LAMBDA_GPUS", "").strip() or "1",
-        config=os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or "n/a",
         token=token,
         channel=channel,
-        git_sha=os.environ.get("LAMBDA_GIT_SHA", "").strip(),
     )
 
 

@@ -15,11 +15,10 @@
 # limitations under the License.
 """Slack-thread and TensorBoard monitor for offline training.
 
-The parent Slack message is the run title plus the user's inputs. Its title
-carries the run status: yellow ``in progress``, green ``done``, or red
-``error`` with the reason. ``chat.update`` edits that same message. When
-``SLACK_MENTION`` is set, the mention is the last block of the parent and is
-not repeated in the thread.
+The parent Slack message is the run title plus the user's inputs. A yellow,
+green, or red icon is the run status. ``SLACK_MENTION`` is in the title.
+An error is a block under the title. ``chat.update`` changes that title on
+the message this process posted and does not rebuild the inputs table.
 Model, data, training, and host config are thread replies. A divider precedes
 the model title and another follows the host table. The last thread reply is
 the training status, ``icon status  |  progress  |  elapsed``, updated in
@@ -305,33 +304,67 @@ def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
     return rows
 
 
-def _workflow_heading(status: str = STATUS_IN_PROGRESS, detail: str = "") -> tuple[str, str]:
+def _clip_error(detail: str) -> str:
+    error = detail.strip()
+    if len(error) > 1500:
+        return error[:1499] + "…"
+    return error
+
+
+def _workflow_heading(status: str = STATUS_IN_PROGRESS) -> tuple[str, str]:
     """Plain title and the heading ``_heading_block`` bolds.
 
-    ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is set.
-    The icon and status are ``in progress``, ``done``, or ``error``. An error
-    appends the detail. The dispatcher mention is not part of the title.
+    The icon is the status. ``LAMBDA_TRAIN`` links to the Actions job when
+    ``LAMBDA_WORKFLOW_URL`` is set. ``SLACK_MENTION`` follows the name.
     """
-    if status not in _STATUS_ICONS:
-        status = STATUS_IN_PROGRESS
-    icon = _STATUS_ICONS[status]
-    error = detail.strip()
-    if status == STATUS_ERROR and len(error) > 1500:
-        error = error[:1499] + "…"
+    icon = _STATUS_ICONS.get(status, _STATUS_ICONS[STATUS_IN_PROGRESS])
     label = "LAMBDA_TRAIN"
-    parts = [f"{icon} {label}", status]
-    if status == STATUS_ERROR and error:
-        parts.append(error)
-    plain = _TITLE_SEP.join(parts)
     url = os.environ.get("LAMBDA_WORKFLOW_URL", "").strip()
     linked = f"<{url}|{label}>" if url else label
-    linked_parts = [f"{icon} {linked}", status]
-    if status == STATUS_ERROR and error:
-        linked_parts.append(error)
-    heading = _TITLE_SEP.join(linked_parts)
+    mention = slack_mention()
+    plain = f"{icon} {label}"
+    heading = f"{icon} {linked}"
+    if mention:
+        plain = f"{plain} {mention}"
+        heading = f"{heading} {mention}"
     if url:
         plain = f"{plain} {url}"
     return plain, heading
+
+
+def replace_parent_heading(
+    text: str,
+    blocks: list[dict[str, Any]],
+    status: str,
+    detail: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    """New icon on a parent this process already posted.
+
+    The inputs table stays as posted. An error replaces the block under the
+    title. A non-error update removes that block.
+    """
+    plain, heading = _workflow_heading(status)
+    lines = text.split("\n")
+    updated = list(blocks)
+    if len(updated) > 1 and isinstance(updated[-1], dict) and updated[-1].get("type") == "section":
+        previous = ""
+        payload = updated[-1].get("text")
+        if isinstance(payload, dict):
+            previous = str(payload.get("text") or "")
+        updated = updated[:-1]
+        if previous and lines and lines[-1] == previous:
+            lines = lines[:-1]
+    if lines:
+        lines[0] = plain
+    else:
+        lines = [plain]
+    if updated and isinstance(updated[0], dict) and updated[0].get("type") == "section":
+        updated[0] = _heading_block(heading)
+    error = _clip_error(detail) if status == STATUS_ERROR else ""
+    if error:
+        lines.append(error)
+        updated.append({"type": "section", "text": {"type": "mrkdwn", "text": error}})
+    return "\n".join(lines), updated
 
 
 def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
@@ -369,28 +402,31 @@ def build_inputs_message(
     *,
     dataset: str,
     git_ref: str,
-    gpus: str,
     config: str,
+    instance_type: str = "",
     git_sha: str = "",
     status: str = STATUS_IN_PROGRESS,
     detail: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Parent message: status title, the inputs that selected this run, then the mention.
+    """Parent message: icon title, the inputs that selected this run, then an error.
 
     ``dataset`` is linked when it is an ``s3://`` URI. A branch ``ref`` value
     links to the branch on GitHub; the key links to the resolved commit when
-    known. ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL``
-    is set. ``status`` is ``in progress``, ``done``, or ``error``. An error
-    appends ``detail``. ``SLACK_MENTION`` is the last block. Thread replies do
-    not repeat it.
+    known. ``instance_type`` is the dispatcher selection, omitted when empty.
+    ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is
+    set. The icon is ``in progress``, ``done``, or ``error``. ``SLACK_MENTION``
+    is in the title. An error is the block under the title. Thread replies do
+    not repeat the mention.
     """
-    plain, heading = _workflow_heading(status, detail)
+    plain, heading = _workflow_heading(status)
     fields: list[MonitorRow] = [
         ("ds", dataset),
         git_ref_row(git_ref, git_sha),
-        ("gpus", gpus),
-        ("config", config),
     ]
+    chosen = instance_type.strip()
+    if chosen:
+        fields.append(("instance", chosen))
+    fields.append(("config", config))
     lines = [
         plain,
         *[f"{key}: {value}" for key, value, _url, _key_url in (_row_parts(row) for row in fields)],
@@ -399,10 +435,10 @@ def build_inputs_message(
     table = _kv_table_block(fields)
     if table:
         blocks.append(table)
-    mention = slack_mention()
-    if mention:
-        lines.append(mention)
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": mention}})
+    error = _clip_error(detail) if status == STATUS_ERROR else ""
+    if error:
+        lines.append(error)
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": error}})
     return "\n".join(lines), blocks
 
 
@@ -432,18 +468,19 @@ def build_parent_message(cfg: TrainPipelineConfig) -> tuple[str, list[dict[str, 
 
     A Lambda run posts this on the instance before training starts. The
     dataset is the local root or repo id. The ref is ``LAMBDA_GIT_REF``; the
-    key links to ``LAMBDA_GIT_SHA`` when that is a full commit. GPU count and
-    config name come from ``LAMBDA_GPUS`` and ``LAMBDA_CONFIG_NAME``.
+    key links to ``LAMBDA_GIT_SHA`` when that is a full commit. The instance
+    type is ``LAMBDA_GPU_MODEL``, the type the dispatcher selected. The config
+    name comes from ``LAMBDA_CONFIG_NAME``.
     """
     dataset = str(cfg.dataset.root) if cfg.dataset.root else str(cfg.dataset.repo_id)
     git_ref = os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown"
     git_sha = os.environ.get("LAMBDA_GIT_SHA", "").strip()
-    gpus = os.environ.get("LAMBDA_GPUS", "").strip() or "1"
+    instance_type = os.environ.get("LAMBDA_GPU_MODEL", "").strip()
     config = os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or "n/a"
     return build_inputs_message(
         dataset=dataset,
         git_ref=git_ref,
-        gpus=gpus,
+        instance_type=instance_type,
         config=config,
         git_sha=git_sha,
     )

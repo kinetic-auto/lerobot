@@ -153,15 +153,15 @@ def test_inputs_message_links_the_dataset(monkeypatch):
     text, blocks = build_inputs_message(
         dataset="s3://kinetic-robotics-learning/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/",
         git_ref="feat/tensorboard-training",
-        gpus="1",
+        instance_type="gpu_1x_a10",
         config="act-chunk100.yaml",
     )
 
-    assert text.startswith(":large_yellow_circle: LAMBDA_TRAIN  |  in progress\n")
+    assert text.startswith(":large_yellow_circle: LAMBDA_TRAIN\n")
     assert "ref: feat/tensorboard-training" in text
-    assert "gpus: 1" in text
+    assert "instance: gpu_1x_a10" in text
     assert "run name:" not in text
-    assert blocks[0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN  |  in progress*"
+    assert blocks[0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN*"
     assert blocks[1]["type"] == "table"
     assert _link_urls(blocks) == [
         "https://s3.console.aws.amazon.com/s3/buckets/kinetic-robotics-learning"
@@ -178,7 +178,7 @@ def test_branch_ref_links_value_to_tree_and_key_to_commit():
     text, blocks = build_inputs_message(
         dataset="s3://bucket/datasets/set/",
         git_ref="feat/tensorboard-training",
-        gpus="1",
+        instance_type="gpu_1x_a10",
         config="example.yaml",
         git_sha=sha,
     )
@@ -208,12 +208,12 @@ def test_inputs_message_links_the_workflow_job(monkeypatch):
     text, blocks = build_inputs_message(
         dataset="s3://bucket/datasets/set/",
         git_ref="feat/tensorboard-training",
-        gpus="1",
+        instance_type="gpu_1x_a10",
         config="example.yaml",
     )
 
-    assert text.startswith(f":large_yellow_circle: LAMBDA_TRAIN  |  in progress {job}\n")
-    assert blocks[0]["text"]["text"] == f"*:large_yellow_circle: <{job}|LAMBDA_TRAIN>  |  in progress*"
+    assert text.startswith(f":large_yellow_circle: LAMBDA_TRAIN {job}\n")
+    assert blocks[0]["text"]["text"] == f"*:large_yellow_circle: <{job}|LAMBDA_TRAIN>*"
 
 
 def test_inputs_message_mentions_the_dispatcher_in_the_title(monkeypatch):
@@ -222,17 +222,15 @@ def test_inputs_message_mentions_the_dispatcher_in_the_title(monkeypatch):
     text, blocks = build_inputs_message(
         dataset="s3://bucket/datasets/set/",
         git_ref="feat/tensorboard-training",
-        gpus="1",
+        instance_type="gpu_1x_a10",
         config="example.yaml",
     )
 
-    assert text.startswith(":large_yellow_circle: LAMBDA_TRAIN  |  in progress\n")
-    assert text.endswith("<@U09GFTPC15J>")
+    assert text.startswith(":large_yellow_circle: LAMBDA_TRAIN <@U09GFTPC15J>\n")
     assert "dispatched by" not in text
-    assert blocks[0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN  |  in progress*"
-    assert "<@" not in blocks[0]["text"]["text"]
+    assert blocks[0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN <@U09GFTPC15J>*"
     assert blocks[1]["type"] == "table"
-    assert blocks[-1]["text"]["text"] == "<@U09GFTPC15J>"
+    assert len(blocks) == 2
 
 
 def test_inputs_message_mentions_the_dispatcher_outside_the_job_link(monkeypatch):
@@ -242,14 +240,13 @@ def test_inputs_message_mentions_the_dispatcher_outside_the_job_link(monkeypatch
     text, blocks = build_inputs_message(
         dataset="s3://bucket/datasets/set/",
         git_ref="feat/tensorboard-training",
-        gpus="1",
+        instance_type="gpu_1x_a10",
         config="example.yaml",
     )
 
-    assert text.startswith(f":large_yellow_circle: LAMBDA_TRAIN  |  in progress {job}\n")
-    assert text.endswith("<@U09GFTPC15J>")
-    assert blocks[0]["text"]["text"] == f"*:large_yellow_circle: <{job}|LAMBDA_TRAIN>  |  in progress*"
-    assert blocks[-1]["text"]["text"] == "<@U09GFTPC15J>"
+    assert text.startswith(f":large_yellow_circle: LAMBDA_TRAIN <@U09GFTPC15J> {job}\n")
+    assert blocks[0]["text"]["text"] == f"*:large_yellow_circle: <{job}|LAMBDA_TRAIN> <@U09GFTPC15J>*"
+    assert blocks[-1]["type"] == "table"
 
 
 def test_invalid_mention_is_omitted_from_the_title(monkeypatch):
@@ -258,13 +255,13 @@ def test_invalid_mention_is_omitted_from_the_title(monkeypatch):
     text, blocks = build_inputs_message(
         dataset="s3://bucket/datasets/set/",
         git_ref="feat/tensorboard-training",
-        gpus="1",
+        instance_type="gpu_1x_a10",
         config="example.yaml",
     )
 
-    assert text.startswith(":large_yellow_circle: LAMBDA_TRAIN  |  in progress\n")
+    assert text.startswith(":large_yellow_circle: LAMBDA_TRAIN\n")
     assert "<!" not in text
-    assert blocks[0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN  |  in progress*"
+    assert blocks[0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN*"
     assert blocks[1]["type"] == "table"
     assert len(blocks) == 2
 
@@ -303,13 +300,13 @@ def test_done_status_is_green(monkeypatch):
     text, blocks = build_inputs_message(
         dataset="s3://bucket/datasets/set/",
         git_ref="feat/tensorboard-training",
-        gpus="1",
+        instance_type="gpu_1x_a10",
         config="example.yaml",
         status="done",
     )
 
-    assert text.startswith(":large_green_circle: LAMBDA_TRAIN  |  done\n")
-    assert blocks[0]["text"]["text"] == "*:large_green_circle: LAMBDA_TRAIN  |  done*"
+    assert text.startswith(":large_green_circle: LAMBDA_TRAIN\n")
+    assert blocks[0]["text"]["text"] == "*:large_green_circle: LAMBDA_TRAIN*"
 
 
 def test_error_status_appends_the_detail(monkeypatch):
@@ -318,17 +315,18 @@ def test_error_status_appends_the_detail(monkeypatch):
     text, blocks = build_inputs_message(
         dataset="s3://bucket/datasets/set/",
         git_ref="feat/tensorboard-training",
-        gpus="1",
+        instance_type="gpu_1x_a10",
         config="example.yaml",
         status="error",
         detail="no capacity for gpu_1x_a10",
     )
 
-    heading = "*:red_circle: LAMBDA_TRAIN  |  error  |  no capacity for gpu_1x_a10*"
-    assert text.startswith(":red_circle: LAMBDA_TRAIN  |  error  |  no capacity for gpu_1x_a10\n")
-    assert blocks[0]["text"]["text"] == heading
-    assert "<@" not in blocks[0]["text"]["text"]
-    assert blocks[-1]["text"]["text"] == "<@U08JKBAESJE>"
+    assert text.startswith(":red_circle: LAMBDA_TRAIN <@U08JKBAESJE>\n")
+    assert text.endswith("no capacity for gpu_1x_a10")
+    assert blocks[0]["text"]["text"] == "*:red_circle: LAMBDA_TRAIN <@U08JKBAESJE>*"
+    assert " | " not in blocks[0]["text"]["text"]
+    assert blocks[1]["type"] == "table"
+    assert blocks[-1]["text"]["text"] == "no capacity for gpu_1x_a10"
 
 
 def test_finished_monitor_does_not_mention_the_dispatcher(monkeypatch):
@@ -352,6 +350,7 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     monkeypatch.setattr("lerobot.common.train_monitor.host_name", lambda: "train-box")
     monkeypatch.setenv("LAMBDA_GIT_REF", "feat/tensorboard-training")
     monkeypatch.delenv("LAMBDA_RESOLVED_REF", raising=False)
+    monkeypatch.setenv("LAMBDA_GPU_MODEL", "gpu_1x_a10")
     for name in ("LAMBDA_GPUS", "LAMBDA_CONFIG_NAME", "LAMBDA_WORKFLOW_URL"):
         monkeypatch.delenv(name, raising=False)
     cfg = _config(tmp_path)
@@ -373,13 +372,14 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     parent = posts[0].kwargs
     assert parent["channel"] == "C1"
     assert "thread_ts" not in parent
-    assert parent["text"].startswith(":large_yellow_circle: LAMBDA_TRAIN  |  in progress\n")
+    assert parent["text"].startswith(":large_yellow_circle: LAMBDA_TRAIN\n")
     assert "ds: user/dataset" in parent["text"]
     assert "ref: feat/tensorboard-training" in parent["text"]
-    assert "gpus: 1" in parent["text"]
+    assert "instance: gpu_1x_a10" in parent["text"]
+    assert "gpus:" not in parent["text"]
     assert "config: n/a" in parent["text"]
     assert "run name:" not in parent["text"]
-    assert parent["blocks"][0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN  |  in progress*"
+    assert parent["blocks"][0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN*"
     assert parent["blocks"][1]["type"] == "table"
     model, data, training_post, host = (post.kwargs for post in posts[1:5])
     assert model["blocks"][0] == {"type": "divider"}
@@ -583,7 +583,7 @@ def test_web_client_posts_parent(tmp_path, monkeypatch):
     client = created["client"]
     assert isinstance(client, _Client)
     assert client.calls[0]["channel"] == "C1"
-    assert str(client.calls[0]["text"]).startswith(":large_yellow_circle: LAMBDA_TRAIN  |  in progress")
+    assert str(client.calls[0]["text"]).startswith(":large_yellow_circle: LAMBDA_TRAIN")
     assert "thread_ts" not in client.calls[0]
     assert client.calls[1]["thread_ts"] == "1.1"
 
@@ -617,7 +617,7 @@ def test_checkpoints_update_one_thread_reply(tmp_path, monkeypatch):
     posts = client.chat_postMessage.call_args_list
     assert len(posts) == 7
     assert "thread_ts" not in posts[0].kwargs
-    assert posts[0].kwargs["text"].startswith(":large_yellow_circle: LAMBDA_TRAIN  |  in progress")
+    assert posts[0].kwargs["text"].startswith(":large_yellow_circle: LAMBDA_TRAIN")
     assert posts[5].kwargs["text"].startswith(":bar_chart: running")
     assert posts[5].kwargs["thread_ts"] == "1710000000.000100"
 

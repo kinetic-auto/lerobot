@@ -366,7 +366,7 @@ def test_training_crash_after_setup_posts_a_thread_reply(monkeypatch, tmp_path: 
     monkeypatch.setenv("SLACK_CHANNEL", "C1")
     monkeypatch.setenv("SLACK_MENTION", "<@U09GFTPC15J>")
 
-    seen: dict[str, object] = {}
+    calls: list[dict[str, object]] = []
 
     class Spec:
         dataset_s3 = "s3://bucket/datasets/set/"
@@ -389,15 +389,20 @@ def test_training_crash_after_setup_posts_a_thread_reply(monkeypatch, tmp_path: 
             return False
 
     def fake_urlopen(request, timeout=0):
-        seen["body"] = json.loads(request.data.decode())
+        del timeout
+        calls.append({"url": request.full_url, "body": json.loads(request.data.decode())})
         return _Response(b'{"ok": true, "ts": "1710000000.000300"}')
 
     def launch(_config_path, _gpus):
         sentinel.write_text("passed\n")
         raise RuntimeError("training crashed")
 
+    from lerobot.scripts import slack_alert
+
+    slack_alert._posted.clear()
+    monkeypatch.setenv("LAMBDA_GPU_MODEL", "gpu_1x_a10")
+    monkeypatch.setenv("LAMBDA_GIT_REF", "patch/instance-type-selection")
     monkeypatch.setattr("lerobot.configs.lambda_train.load_lambda_train_spec", lambda _path: Spec())
-    monkeypatch.setattr("lerobot.configs.lambda_train._open_slack", lambda *_a, **_k: "thread")
     monkeypatch.setattr("lerobot.configs.lambda_train._sync_dataset", lambda *_a, **_k: None)
     monkeypatch.setattr("lerobot.configs.lambda_train._validate_dataset", lambda *_a, **_k: None)
     monkeypatch.setattr("lerobot.configs.lambda_train._launch_training", launch)
@@ -406,14 +411,23 @@ def test_training_crash_after_setup_posts_a_thread_reply(monkeypatch, tmp_path: 
     with pytest.raises(SystemExit, match="training crashed"):
         _run_on_instance(str(tmp_path / "train.yaml"))
 
-    body = seen["body"]
+    assert [call["url"] for call in calls] == [
+        "https://slack.com/api/chat.postMessage",
+        "https://slack.com/api/chat.update",
+    ]
+    posted = calls[0]["body"]
+    body = calls[1]["body"]
+    assert isinstance(posted, dict)
     assert isinstance(body, dict)
-    assert body["ts"] == "thread"
+    assert body["ts"] == "1710000000.000300"
     assert "thread_ts" not in body
     assert body["channel"] == "C1"
-    assert body["text"].startswith(":red_circle: LAMBDA_TRAIN  |  error  |  training crashed")
-    assert "<@" not in body["blocks"][0]["text"]["text"]
-    assert body["blocks"][-1]["text"]["text"] == "<@U09GFTPC15J>"
+    assert body["blocks"][1:-1] == posted["blocks"][1:]
+    assert "instance: gpu_1x_a10" in body["text"]
+    assert body["text"].startswith(":red_circle: LAMBDA_TRAIN <@U09GFTPC15J>")
+    assert body["blocks"][0]["text"]["text"].endswith("<@U09GFTPC15J>*")
+    assert " | " not in body["blocks"][0]["text"]["text"]
+    assert body["blocks"][-1]["text"]["text"] == "training crashed"
 
 
 def test_checkpoint_s3_uri_uses_the_step_name():

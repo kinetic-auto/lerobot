@@ -8,11 +8,10 @@
 #   CONFIG_NAME    bare yaml filename
 #   CONFIG_PATH    checkout-relative path found by the workflow
 #   DATASET_S3     dataset object to sync; the models prefix follows this path
-#   GPUS           1, 2, or 4
 #   GIT_REF        dispatch input: branch name or full SHA, shown in Slack
 #   GIT_SHA        full commit the ref resolved to
 #   RESOLVED_REF   branch name from the ref step
-#   INSTANCE_TYPE  gpu_Nx_* from the resolve step
+#   INSTANCE_TYPE  gpu_Nx_* from the resolve step. N is the GPU count.
 #   REGION         region from the resolve step
 #   IMAGE_TAG      kinetic-lerobot tag to pull. Empty uses latest.
 #   SLACK_BOT_TOKEN  forwarded into the container; the workflow does not post
@@ -110,13 +109,15 @@ CLOUD="${REPO}/.github/scripts/lambda_cloud.sh"
 CONFIG_NAME="${CONFIG_NAME:-}"
 CONFIG_PATH="${CONFIG_PATH:-}"
 DATASET_S3="${DATASET_S3:-}"
-GPUS="${GPUS:-}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-}"
 REGION="${REGION:-}"
 RESOLVED_REF="${RESOLVED_REF:-}"
 GIT_REF="${GIT_REF:-${RESOLVED_REF}}"
 GIT_SHA="${GIT_SHA:-}"
-[[ "${GPUS}" == "1" || "${GPUS}" == "2" || "${GPUS}" == "4" ]] || die "gpus must be 1, 2, or 4, got '${GPUS}'"
+# gpu_1x_*, gpu_2x_*, gpu_4x_*. The count is the N in the slug.
+[[ "${INSTANCE_TYPE}" =~ ^gpu_([124])x_[a-z0-9_]+$ ]] || \
+    die "instance type must be gpu_1x_*, gpu_2x_*, or gpu_4x_*; got '${INSTANCE_TYPE}'"
+GPUS="${BASH_REMATCH[1]}"
 [[ -n "${CONFIG_PATH}" && -f "${REPO}/${CONFIG_PATH}" ]] || die "config not found: ${CONFIG_PATH}"
 CONFIG_FILE="${REPO}/${CONFIG_PATH}"
 [[ -n "${LAMBDA_CLOUD_API_KEY:-}" ]] || die "LAMBDA_CLOUD_API_KEY is not set"
@@ -141,7 +142,6 @@ log "launching ${INSTANCE_TYPE} in ${REGION} as ${LEROBOT_SESSION_NAME}"
 launch_out="$(mktemp)"
 trap 'rm -f "${launch_out}"' EXIT
 "${CLOUD}" launch \
-    --gpus "${GPUS}" \
     --instance-type "${INSTANCE_TYPE}" \
     --region "${REGION}" \
     --ssh-key-name "${SSH_KEY_NAME}" \

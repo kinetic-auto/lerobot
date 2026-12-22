@@ -243,38 +243,35 @@ def _run_on_instance(config_path: str) -> None:
     os.environ["LAMBDA_MODELS_S3"] = models_s3
     os.environ.setdefault("SLACK_CHANNEL", _SLACK_CHANNEL)
     gpus = os.environ.get("LAMBDA_GPUS", "1").strip()
-    thread_ts, setup_ts = _open_slack(spec.dataset_s3, gpus, config_name)
+    thread_ts = _open_slack(spec.dataset_s3, gpus, config_name)
 
     try:
         with _log_group("sync dataset"):
             _sync_dataset(spec.dataset_s3, Path(spec.cfg.dataset.root or ""))
-            setup_ts = _slack(thread_ts, setup_ts, "running", "validating the dataset")
         with _log_group("validate dataset"):
             _validate_dataset(Path(spec.cfg.dataset.root or ""))
-            setup_ts = _slack(thread_ts, setup_ts, "running", "starting training")
         os.environ["SLACK_THREAD_TS"] = thread_ts
-        os.environ["SLACK_SETUP_TS"] = setup_ts
         with _log_group("train"):
             _launch_training(config_path, gpus)
+        with _log_group("publish"):
+            _publish(Path("model_zoo") / spec.cfg.dataset_name / name, models_s3)
     except Exception as exc:
         detail = _setup_failure_detail(exc)
-        _fail_setup_unless_passed(thread_ts, setup_ts, detail)
+        _fail_setup_unless_passed(thread_ts, "", detail)
         raise SystemExit(detail) from exc
     except SystemExit as exc:
-        _fail_setup_unless_passed(thread_ts, setup_ts, _setup_failure_detail(exc))
+        _fail_setup_unless_passed(thread_ts, "", _setup_failure_detail(exc))
         raise
-
-    with _log_group("publish"):
-        _publish(Path("model_zoo") / spec.cfg.dataset_name / name, models_s3)
+    _set_parent_status(thread_ts, "done", "")
 
 
-def _open_slack(dataset_s3: str, gpus: str, config_name: str) -> tuple[str, str]:
-    from lerobot.scripts.slack_alert import post_inputs, set_setup_status
+def _open_slack(dataset_s3: str, gpus: str, config_name: str) -> str:
+    from lerobot.scripts.slack_alert import post_inputs
 
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
     channel = os.environ.get("SLACK_CHANNEL", "").strip()
     if not token or not channel:
-        return "", ""
+        return ""
     thread_ts = post_inputs(
         dataset=dataset_s3,
         git_ref=os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown",
@@ -284,43 +281,31 @@ def _open_slack(dataset_s3: str, gpus: str, config_name: str) -> tuple[str, str]
         channel=channel,
         git_sha=os.environ.get("LAMBDA_GIT_SHA", "").strip(),
     )
-    if not thread_ts:
-        return "", ""
-    setup_ts = set_setup_status(
-        thread_ts=thread_ts,
-        status_ts="",
-        status="running",
-        detail="syncing the dataset",
-        token=token,
-        channel=channel,
-    )
-    return thread_ts, setup_ts or ""
+    return thread_ts or ""
 
 
-def _slack(thread_ts: str, setup_ts: str, status: str, detail: str) -> str:
+def _set_parent_status(thread_ts: str, status: str, detail: str) -> None:
+    """Edit the parent title. Missing Slack config does not raise."""
     if not thread_ts:
-        return setup_ts
-    from lerobot.scripts.slack_alert import set_setup_status
+        return
+    from lerobot.scripts.slack_alert import update_run_status
 
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
     channel = os.environ.get("SLACK_CHANNEL", "").strip()
     if not token or not channel:
-        return setup_ts
-    posted = set_setup_status(
-        thread_ts=thread_ts,
-        status_ts=setup_ts,
+        return
+    update_run_status(
+        message_ts=thread_ts,
         status=status,
         detail=detail,
+        dataset=os.environ.get("LAMBDA_DATASET_S3", "").strip() or "unknown",
+        git_ref=os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown",
+        gpus=os.environ.get("LAMBDA_GPUS", "").strip() or "1",
+        config=os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or "n/a",
         token=token,
         channel=channel,
+        git_sha=os.environ.get("LAMBDA_GIT_SHA", "").strip(),
     )
-    return posted or setup_ts
-
-
-def _setup_already_passed() -> bool:
-    """True once TrainMonitor has written the setup-passed sentinel."""
-    path = os.environ.get("LAMBDA_SETUP_SENTINEL", "").strip()
-    return bool(path) and Path(path).is_file()
 
 
 def _setup_failure_detail(exc: BaseException) -> str:
@@ -333,33 +318,12 @@ def _setup_failure_detail(exc: BaseException) -> str:
 
 
 def _fail_setup_unless_passed(thread_ts: str, setup_ts: str, detail: str) -> None:
-    """Mark setup failed unless training already started and wrote the sentinel.
+    """Set the parent to error. The sentinel no longer picks a different reply.
 
-    After the sentinel, setup stays passed and one thread reply reports the
-    training failure. That reply is where the dispatcher is mentioned.
+    ``setup_ts`` is unused. Setup and training failures both edit the parent.
     """
-    if _setup_already_passed():
-        _notify_training_failed(thread_ts, detail)
-        return
-    _slack(thread_ts, setup_ts, "failed", detail)
-
-
-def _notify_training_failed(thread_ts: str, detail: str) -> None:
-    """Post the training-failed reply. Missing Slack config does not raise."""
-    if not thread_ts:
-        return
-    from lerobot.scripts.slack_alert import post_training_failed
-
-    token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
-    channel = os.environ.get("SLACK_CHANNEL", "").strip()
-    if not token or not channel:
-        return
-    post_training_failed(
-        thread_ts=thread_ts,
-        detail=detail,
-        token=token,
-        channel=channel,
-    )
+    del setup_ts
+    _set_parent_status(thread_ts, "error", detail)
 
 
 def _sync_dataset(uri: str, root: Path) -> None:

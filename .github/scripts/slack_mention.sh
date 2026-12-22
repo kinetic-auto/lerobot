@@ -9,7 +9,8 @@
 #
 # post-resolve-failure
 #   Posts the early-exit alert when the selected instance type could not be
-#   resolved, then one thread reply listing gpu_1x_*, gpu_2x_*, and gpu_4x_*
+#   resolved. The parent title is the error status. The dispatcher mention is
+#   the last block. One thread reply lists gpu_1x_*, gpu_2x_*, and gpu_4x_*
 #   types that still have capacity. Reads LAMBDA_AVAILABLE_TSV, or
 #   $RUNNER_TEMP/lambda-available.tsv. Skips when SLACK_BOT_TOKEN or the
 #   channel is missing. A missing dispatcher mention still posts. Slack
@@ -158,7 +159,7 @@ post_message() {
 }
 
 post_resolve_failure() {
-    local token channel mention instance url heading text detail blocks payload response ts thread
+    local token channel mention instance url heading plain text blocks payload response ts thread
     token="${SLACK_BOT_TOKEN:-}"
     channel="${SLACK_CHANNEL:-${CHANNEL_DEFAULT}}"
     mention="${SLACK_MENTION:-}"
@@ -174,32 +175,26 @@ post_resolve_failure() {
     if [[ -z "${instance}" ]]; then
         instance="the selected instance type"
     fi
-    heading=":red_circle: Lambda train did not start  |  no capacity for \`${instance}\`"
-    detail="The workflow exited before a machine was launched."
-    text="${heading}"
-    if [[ -n "${mention}" ]]; then
-        text="${mention} ${text}"
-    fi
+    plain=":red_circle: LAMBDA_TRAIN  |  error  |  no capacity for ${instance}"
+    text="${plain}"
     if [[ -n "${url}" ]]; then
         text="${text} ${url}"
+        heading=":red_circle: <${url}|LAMBDA_TRAIN>  |  error  |  no capacity for ${instance}"
+    else
+        heading="${plain}"
+    fi
+    if [[ -n "${mention}" ]]; then
+        text="${text} ${mention}"
     fi
     blocks="$(
         jq -n \
             --arg heading "${heading}" \
             --arg mention "${mention}" \
-            --arg detail "${detail}" \
-            --arg url "${url}" \
             '
             def section($body): {type: "section", text: {type: "mrkdwn", text: $body}};
             [
                 section("*\($heading)*"),
-                section(
-                    [
-                        (if $mention != "" then $mention else empty end),
-                        $detail,
-                        (if $url != "" then "<\($url)|Actions run>" else empty end)
-                    ] | join("\n")
-                )
+                (if $mention != "" then section($mention) else empty end)
             ]
             '
     )"

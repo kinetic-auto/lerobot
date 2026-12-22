@@ -15,20 +15,18 @@
 # limitations under the License.
 """Slack-thread and TensorBoard monitor for offline training.
 
-The parent Slack message is the run title plus the user's inputs, and it is not
-edited. When ``SLACK_MENTION`` is set, that mention is the title suffix and the
-only mention in the thread. The first thread reply is the setup status. The
-instance updates that reply until training starts, including the error when
-setup fails. A crash after setup has passed is a separate thread reply. None
-of the thread replies mention the dispatcher.
-Model, data, training, and host config follow it. A divider precedes the model
-title and another follows the host table, so those four replies are the run's
-params, refs, and shortcuts. The last thread reply is the
-training status, ``icon status  |  progress  |  elapsed``, updated in place, and
-it carries the loss plot. Train and test losses are also written as TensorBoard
-scalars under ``{output_dir}/tensorboard``. The event file is written without
-the tensorboard package. A Slack or TensorBoard failure is logged and swallowed
-so training continues.
+The parent Slack message is the run title plus the user's inputs. Its title
+carries the run status: yellow ``in progress``, green ``done``, or red
+``error`` with the reason. ``chat.update`` edits that same message. When
+``SLACK_MENTION`` is set, the mention is the last block of the parent and is
+not repeated in the thread.
+Model, data, training, and host config are thread replies. A divider precedes
+the model title and another follows the host table. The last thread reply is
+the training status, ``icon status  |  progress  |  elapsed``, updated in
+place, and it carries the loss plot. Train and test losses are also written
+as TensorBoard scalars under ``{output_dir}/tensorboard``. The event file is
+written without the tensorboard package. A Slack or TensorBoard failure is
+logged and swallowed so training continues.
 """
 
 from __future__ import annotations
@@ -74,6 +72,14 @@ SECTION_ICONS = {
 }
 # Same separator as console visit alerts (``title  |  system  |  location``).
 _TITLE_SEP = "  |  "
+STATUS_IN_PROGRESS = "in progress"
+STATUS_DONE = "done"
+STATUS_ERROR = "error"
+_STATUS_ICONS = {
+    STATUS_IN_PROGRESS: ":large_yellow_circle:",
+    STATUS_DONE: ":large_green_circle:",
+    STATUS_ERROR: ":red_circle:",
+}
 _LossSeries = list[tuple[int, float]]
 # (key, value), (key, value, value_url), or
 # (key, value, value_url, key_url). An s3:// value is linked when value_url is omitted.
@@ -299,19 +305,33 @@ def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
     return rows
 
 
-def _workflow_heading() -> tuple[str, str]:
+def _workflow_heading(status: str = STATUS_IN_PROGRESS, detail: str = "") -> tuple[str, str]:
     """Plain title and the heading ``_heading_block`` bolds.
 
     ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is set.
-    ``SLACK_MENTION`` follows the word and is the only mention in the thread.
+    The icon and status are ``in progress``, ``done``, or ``error``. An error
+    appends the detail. The dispatcher mention is not part of the title.
     """
-    mention = slack_mention()
-    suffix = f" {mention}" if mention else ""
-    title = f"LAMBDA_TRAIN{suffix}"
+    if status not in _STATUS_ICONS:
+        status = STATUS_IN_PROGRESS
+    icon = _STATUS_ICONS[status]
+    error = detail.strip()
+    if status == STATUS_ERROR and len(error) > 1500:
+        error = error[:1499] + "…"
+    label = "LAMBDA_TRAIN"
+    parts = [f"{icon} {label}", status]
+    if status == STATUS_ERROR and error:
+        parts.append(error)
+    plain = _TITLE_SEP.join(parts)
     url = os.environ.get("LAMBDA_WORKFLOW_URL", "").strip()
-    if not url:
-        return title, title
-    return f"{title} {url}", f"<{url}|LAMBDA_TRAIN>{suffix}"
+    linked = f"<{url}|{label}>" if url else label
+    linked_parts = [f"{icon} {linked}", status]
+    if status == STATUS_ERROR and error:
+        linked_parts.append(error)
+    heading = _TITLE_SEP.join(linked_parts)
+    if url:
+        plain = f"{plain} {url}"
+    return plain, heading
 
 
 def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
@@ -352,16 +372,19 @@ def build_inputs_message(
     gpus: str,
     config: str,
     git_sha: str = "",
+    status: str = STATUS_IN_PROGRESS,
+    detail: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Parent message: title plus the inputs that selected this run.
+    """Parent message: status title, the inputs that selected this run, then the mention.
 
     ``dataset`` is linked when it is an ``s3://`` URI. A branch ``ref`` value
     links to the branch on GitHub; the key links to the resolved commit when
     known. ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL``
-    is set. ``SLACK_MENTION`` is the title suffix. Thread replies do not
-    repeat it.
+    is set. ``status`` is ``in progress``, ``done``, or ``error``. An error
+    appends ``detail``. ``SLACK_MENTION`` is the last block. Thread replies do
+    not repeat it.
     """
-    plain, heading = _workflow_heading()
+    plain, heading = _workflow_heading(status, detail)
     fields: list[MonitorRow] = [
         ("ds", dataset),
         git_ref_row(git_ref, git_sha),
@@ -376,31 +399,16 @@ def build_inputs_message(
     table = _kv_table_block(fields)
     if table:
         blocks.append(table)
+    mention = slack_mention()
+    if mention:
+        lines.append(mention)
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": mention}})
     return "\n".join(lines), blocks
 
 
 def build_status_message(status: str, detail: str) -> tuple[str, list[dict[str, Any]]]:
     """One line: ``:bar_chart: status  |  detail``."""
     line = _TITLE_SEP.join([f"{SECTION_ICONS['monitor']} {status}", detail])
-    return line, [_heading_block(line)]
-
-
-def build_setup_status_message(status: str, detail: str) -> tuple[str, list[dict[str, Any]]]:
-    """First thread reply: green or red icon, then ``setup status  |  detail``.
-
-    ``failed`` is the error state and uses a red circle. Every other status is
-    no error and uses a green circle. ``detail`` is the current step, or the
-    error text when setup fails. This reply is not the training progress line
-    and does not carry the loss plot or the dispatcher mention.
-    """
-    text = detail.strip()
-    if len(text) > 1500:
-        text = text[:1499] + "…"
-    icon = ":red_circle:" if status == "failed" else ":large_green_circle:"
-    parts = [f"{icon} setup {status}"]
-    if text:
-        parts.append(text)
-    line = _TITLE_SEP.join(parts)
     return line, [_heading_block(line)]
 
 
@@ -471,21 +479,6 @@ def build_monitor_message(status: str, progress: str, elapsed: str) -> tuple[str
     replaces the monitor key/value table and does not mention the dispatcher.
     """
     line = _TITLE_SEP.join([f"{SECTION_ICONS['monitor']} {status}", progress, elapsed])
-    return line, [_heading_block(line)]
-
-
-def build_training_failed_message(detail: str) -> tuple[str, list[dict[str, Any]]]:
-    """Thread reply when training crashes after setup has passed.
-
-    The setup line stays ``passed``. This reply does not mention the dispatcher.
-    """
-    text = detail.strip()
-    if len(text) > 1500:
-        text = text[:1499] + "…"
-    parts = [":red_circle: training failed"]
-    if text:
-        parts.append(text)
-    line = _TITLE_SEP.join(parts)
     return line, [_heading_block(line)]
 
 
@@ -691,9 +684,9 @@ class TrainMonitor:
     def start(self, step: int = 0) -> None:
         """Open TensorBoard, mark setup passed, post config, then the training status.
 
-        ``SLACK_THREAD_TS`` means supertower already posted the parent and the
-        setup reply. That reply is marked passed and is not used for the loss
-        plot. The training status is a new last reply.
+        ``SLACK_THREAD_TS`` means the instance already posted the parent. The
+        training status is a new last reply. The parent title is not the
+        progress line.
         """
         self._open_writer()
         if self.cfg.resume:
@@ -778,25 +771,7 @@ class TrainMonitor:
         return True
 
     def _mark_setup_passed(self) -> None:
-        text, blocks = build_setup_status_message("passed", "training started")
-        if self.setup_ts:
-            self._update(text, blocks, ts=self.setup_ts)
-        else:
-            self._post_setup(text, blocks)
         self._write_setup_sentinel()
-
-    def _post_setup(self, text: str, blocks: list[dict[str, Any]]) -> None:
-        if not self.thread_ts:
-            return
-        response = self._post(text, blocks, thread_ts=self.thread_ts)
-        if response is None:
-            return
-        setup_ts = response.get("ts")
-        if not setup_ts:
-            logger.warning("Slack setup reply did not return a timestamp.")
-            return
-        self.setup_ts = str(setup_ts)
-        self._write_thread()
 
     def _write_setup_sentinel(self) -> None:
         path = os.environ.get(SETUP_SENTINEL_ENV, "").strip()

@@ -156,13 +156,17 @@ def test_resolve_failure_posts_the_mention_and_available_types(tmp_path: Path):
     parent, thread = _payloads(argv)
     assert parent["channel"] == "C0CLNAGR3H8"
     assert parent["text"] == (
-        "<@U05LNE35934> :red_circle: Lambda train did not start  |  "
-        "no capacity for `gpu_1x_a10` "
-        "https://github.com/kinetic-auto/lerobot/actions/runs/1"
+        ":red_circle: LAMBDA_TRAIN  |  error  |  no capacity for gpu_1x_a10 "
+        "https://github.com/kinetic-auto/lerobot/actions/runs/1 "
+        "<@U05LNE35934>"
     )
-    assert parent["blocks"][0]["text"]["text"].startswith("*:red_circle:")
-    assert "<@U05LNE35934>" in parent["blocks"][1]["text"]["text"]
-    assert "exited before a machine was launched" in parent["blocks"][1]["text"]["text"]
+    assert parent["blocks"][0]["text"]["text"] == (
+        "*:red_circle: <https://github.com/kinetic-auto/lerobot/actions/runs/1|LAMBDA_TRAIN>"
+        "  |  error  |  no capacity for gpu_1x_a10*"
+    )
+    assert "<@" not in parent["blocks"][0]["text"]["text"]
+    assert parent["blocks"][-1]["text"]["text"] == "<@U05LNE35934>"
+    assert "exited before" not in parent["text"]
     assert thread["thread_ts"] == "1700000000.000100"
     assert thread["text"] == "Instance types with capacity"
     rows = thread["blocks"][0]["rows"]
@@ -189,7 +193,8 @@ def test_resolve_failure_posts_without_a_mention(tmp_path: Path):
     assert completed.stdout.strip() == "slack=posted"
     parent, thread = _payloads(argv)
     assert not parent["text"].startswith("<@")
-    assert "no capacity for `gpu_1x_a10`" in parent["text"]
+    assert parent["text"].startswith(":red_circle: LAMBDA_TRAIN  |  error  |  no capacity for gpu_1x_a10")
+    assert len(parent["blocks"]) == 1
     assert thread["text"] == "No 1, 2, or 4 GPU type has capacity."
     assert "thread_ts" in thread
 

@@ -40,7 +40,7 @@ def test_post_inputs_skips_without_a_token(monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "slack=skipped"
 
 
-def test_set_status_posts_the_first_reply(monkeypatch, capsys):
+def test_update_status_edits_the_parent(monkeypatch, capsys):
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
     monkeypatch.setenv("SLACK_CHANNEL", "C1")
     seen: dict[str, object] = {}
@@ -62,23 +62,30 @@ def test_set_status_posts_the_first_reply(monkeypatch, capsys):
 
     code = main(
         [
-            "set-status",
-            "--thread-ts",
+            "update-status",
+            "--message-ts",
             "1710000000.000100",
             "--status",
-            "running",
-            "--detail",
-            "resolving a 1-GPU instance",
+            "done",
+            "--dataset",
+            "s3://bucket/datasets/set/",
+            "--git-ref",
+            "feat/tensorboard-training",
+            "--gpus",
+            "1",
+            "--config",
+            "example.yaml",
         ]
     )
 
     assert code == 0
-    assert capsys.readouterr().out.strip() == "setup_ts=1710000000.000200"
-    assert seen["url"] == "https://slack.com/api/chat.postMessage"
+    assert capsys.readouterr().out.strip() == "message_ts=1710000000.000100"
+    assert seen["url"] == "https://slack.com/api/chat.update"
     body = seen["body"]
     assert isinstance(body, dict)
-    assert body["thread_ts"] == "1710000000.000100"
-    assert body["text"] == (":large_green_circle: setup running  |  resolving a 1-GPU instance")
+    assert body["ts"] == "1710000000.000100"
+    assert "thread_ts" not in body
+    assert body["text"].startswith(":large_green_circle: LAMBDA_TRAIN  |  done")
     assert request_has_no_token(seen)
 
 

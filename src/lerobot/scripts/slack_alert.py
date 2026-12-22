@@ -13,12 +13,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Post or update the Lambda train Slack alert without slack-sdk.
+"""Post or update the Lambda train Slack parent without slack-sdk.
 
-The instance posts the parent and the setup status, the first thread reply,
-then updates that reply until training starts. The training status is a later
-reply and is not posted here. Missing ``SLACK_BOT_TOKEN`` or ``SLACK_CHANNEL``
-prints ``slack=skipped`` and exits 0.
+The instance posts the parent as ``in progress`` and later edits that same
+message to ``done`` or ``error``. Missing ``SLACK_BOT_TOKEN`` or
+``SLACK_CHANNEL`` prints ``slack=skipped`` and exits 0.
 
 Example:
 
@@ -27,9 +26,8 @@ python -m lerobot.scripts.slack_alert post-inputs \\
   --dataset s3://bucket/datasets/lerobotv3/ur20/door_unlatch/teleop/v3.2.0/ \\
   --git-ref feat/tensorboard-training --git-sha <40-hex> --gpus 1 \\
   --config act-chunk100.yaml
-python -m lerobot.scripts.slack_alert set-status \\
-  --thread-ts 1710000000.000100 --status running \\
-  --detail "resolving a 1-GPU instance"
+python -m lerobot.scripts.slack_alert update-status \\
+  --message-ts 1710000000.000100 --status done
 ```
 """
 
@@ -46,9 +44,10 @@ from typing import Any
 from lerobot.common.train_monitor import (
     SLACK_CHANNEL_ENV,
     SLACK_TOKEN_ENV,
+    STATUS_DONE,
+    STATUS_ERROR,
+    STATUS_IN_PROGRESS,
     build_inputs_message,
-    build_setup_status_message,
-    build_training_failed_message,
 )
 
 
@@ -61,6 +60,8 @@ def post_inputs(
     token: str,
     channel: str,
     git_sha: str = "",
+    status: str = STATUS_IN_PROGRESS,
+    detail: str = "",
 ) -> str | None:
     """Post the parent message. Returns the thread timestamp, or None when Slack skips."""
     text, blocks = build_inputs_message(
@@ -69,6 +70,8 @@ def post_inputs(
         gpus=gpus,
         config=config,
         git_sha=git_sha,
+        status=status,
+        detail=detail,
     )
     response = _api(token, "chat.postMessage", {"channel": channel, "text": text, "blocks": blocks})
     if response is None:
@@ -77,53 +80,35 @@ def post_inputs(
     return thread_ts or None
 
 
-def set_setup_status(
+def update_run_status(
     *,
-    thread_ts: str,
-    status_ts: str,
+    message_ts: str,
     status: str,
     detail: str,
+    dataset: str,
+    git_ref: str,
+    gpus: str,
+    config: str,
     token: str,
     channel: str,
-) -> str | None:
-    """Post or update the setup reply. Returns the reply timestamp, or None when Slack skips."""
-    text, blocks = build_setup_status_message(status, detail)
-    if status_ts:
-        response = _api(
-            token,
-            "chat.update",
-            {"channel": channel, "ts": status_ts, "text": text, "blocks": blocks},
-        )
-        return status_ts if response is not None else None
+    git_sha: str = "",
+) -> bool:
+    """Edit the parent message. False when Slack skips."""
+    text, blocks = build_inputs_message(
+        dataset=dataset,
+        git_ref=git_ref,
+        gpus=gpus,
+        config=config,
+        git_sha=git_sha,
+        status=status,
+        detail=detail,
+    )
     response = _api(
         token,
-        "chat.postMessage",
-        {"channel": channel, "thread_ts": thread_ts, "text": text, "blocks": blocks},
+        "chat.update",
+        {"channel": channel, "ts": message_ts, "text": text, "blocks": blocks},
     )
-    if response is None:
-        return None
-    posted = str(response.get("ts") or "")
-    return posted or None
-
-
-def post_training_failed(
-    *,
-    thread_ts: str,
-    detail: str,
-    token: str,
-    channel: str,
-) -> str | None:
-    """Post one thread reply for a crash after setup passed. None when Slack skips."""
-    text, blocks = build_training_failed_message(detail)
-    response = _api(
-        token,
-        "chat.postMessage",
-        {"channel": channel, "thread_ts": thread_ts, "text": text, "blocks": blocks},
-    )
-    if response is None:
-        return None
-    posted = str(response.get("ts") or "")
-    return posted or None
+    return response is not None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -138,11 +123,15 @@ def main(argv: list[str] | None = None) -> int:
     post.add_argument("--gpus", required=True)
     post.add_argument("--config", required=True)
 
-    status = sub.add_parser("set-status")
-    status.add_argument("--thread-ts", required=True)
-    status.add_argument("--status-ts", default="")
-    status.add_argument("--status", required=True)
-    status.add_argument("--detail", required=True)
+    status = sub.add_parser("update-status")
+    status.add_argument("--message-ts", required=True)
+    status.add_argument("--status", required=True, choices=(STATUS_IN_PROGRESS, STATUS_DONE, STATUS_ERROR))
+    status.add_argument("--detail", default="")
+    status.add_argument("--dataset", default="")
+    status.add_argument("--git-ref", default="")
+    status.add_argument("--git-sha", default="")
+    status.add_argument("--gpus", default="")
+    status.add_argument("--config", default="")
 
     args = parser.parse_args(argv)
     token = os.environ.get(SLACK_TOKEN_ENV, "").strip()
@@ -166,16 +155,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"channel={channel}")
         return 0
 
-    setup_ts = set_setup_status(
-        thread_ts=args.thread_ts,
-        status_ts=str(args.status_ts or "").strip(),
+    updated = update_run_status(
+        message_ts=args.message_ts,
         status=args.status,
         detail=args.detail,
+        dataset=args.dataset or os.environ.get("LAMBDA_DATASET_S3", "").strip() or "unknown",
+        git_ref=args.git_ref or os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown",
+        gpus=args.gpus or os.environ.get("LAMBDA_GPUS", "").strip() or "1",
+        config=args.config or os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or "n/a",
         token=token,
         channel=channel,
+        git_sha=args.git_sha or os.environ.get("LAMBDA_GIT_SHA", "").strip(),
     )
-    if setup_ts:
-        print(f"setup_ts={setup_ts}")
+    if updated:
+        print(f"message_ts={args.message_ts}")
     return 0
 
 

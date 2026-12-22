@@ -18,6 +18,9 @@
 #   SLACK_MENTION    Slack mention for the parent title, or empty
 #   SLACK_THREAD_TS  parent the workflow already posted, or empty
 #   SLACK_PARENT_STATE  JSON record of that parent, on this machine
+#   LEROBOT_CLONE_TOKEN  classic PAT used to clone this repo on the instance.
+#                       Not the Actions GITHUB_TOKEN, which expires when the
+#                       handoff job ends.
 
 set -euo pipefail
 
@@ -150,11 +153,12 @@ GIT_SHA="${GIT_SHA:-}"
     die "instance type must be gpu_1x_*, gpu_2x_*, or gpu_4x_*; got '${INSTANCE_TYPE}'"
 GPUS="${BASH_REMATCH[1]}"
 [[ -n "${CONFIG_PATH}" && -f "${REPO}/${CONFIG_PATH}" ]] || die "config not found: ${CONFIG_PATH}"
-CONFIG_FILE="${REPO}/${CONFIG_PATH}"
 [[ -n "${LAMBDA_CLOUD_API_KEY:-}" ]] || die "LAMBDA_CLOUD_API_KEY is not set"
 [[ -n "${AWS_ACCESS_KEY_ID:-}" && -n "${AWS_SECRET_ACCESS_KEY:-}" ]] || die "AWS keys are not set"
 [[ -n "${INSTANCE_TYPE}" && -n "${REGION}" ]] || die "INSTANCE_TYPE and REGION are required"
 [[ -n "${RESOLVED_REF}" ]] || die "RESOLVED_REF is required"
+[[ "${GIT_SHA}" =~ ^[0-9a-f]{40}$ ]] || die "GIT_SHA must be a full commit SHA"
+[[ -n "${LEROBOT_CLONE_TOKEN:-}" ]] || die "LEROBOT_CLONE_TOKEN is not set"
 key="${HOME}/.ssh/id_ed25519"
 [[ -f "${key}" ]] || die "ssh key not found: ${key}"
 
@@ -208,20 +212,55 @@ while true; do
     sleep 15
 done
 
-log "copying code to ${ip}"
-ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "mkdir -p ~/train-src" || die "preparing ${ip} failed"
-rsync -a --delete -e "ssh ${SSH_OPTS[*]}" "${REPO}/src/" "${SSH_USER}@${ip}:~/train-src/" \
-    || die "copying the source to ${ip} failed"
-scp "${SSH_OPTS[@]}" "${CONFIG_FILE}" "${SSH_USER}@${ip}:~/train.yaml" \
-    || die "copying the config to ${ip} failed"
-parent_script="${REPO}/.github/scripts/slack_parent.sh"
+REMOTE_REPO="/home/ubuntu/lerobot"
+CLONE_REPO="${GITHUB_REPOSITORY:-kinetic-auto/lerobot}"
+log "cloning ${CLONE_REPO} at ${GIT_SHA} onto ${ip}"
+ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
+    "LEROBOT_CLONE_TOKEN=$(printf %q "${LEROBOT_CLONE_TOKEN}") GIT_SHA=$(printf %q "${GIT_SHA}") CONFIG_PATH=$(printf %q "${CONFIG_PATH}") CLONE_REPO=$(printf %q "${CLONE_REPO}") REMOTE_REPO=$(printf %q "${REMOTE_REPO}") bash -s" <<'CLONE' \
+    || die "cloning ${CLONE_REPO} onto ${ip} failed"
+set -euo pipefail
+if ! command -v git >/dev/null; then
+    sudo apt-get update
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y git
+fi
+askpass="$(mktemp)"
+trap 'rm -f "${askpass}"' EXIT
+cat > "${askpass}" <<'ASKPASS'
+#!/bin/sh
+case "$1" in
+    Username*) printf '%s\n' "x-access-token" ;;
+    *) printf '%s\n' "${LEROBOT_CLONE_TOKEN}" ;;
+esac
+ASKPASS
+chmod 700 "${askpass}"
+export GIT_ASKPASS="${askpass}"
+export GIT_TERMINAL_PROMPT=0
+rm -rf "${REMOTE_REPO}"
+git clone --no-checkout "https://github.com/${CLONE_REPO}.git" "${REMOTE_REPO}"
+git -C "${REMOTE_REPO}" fetch --depth=1 origin "${GIT_SHA}"
+git -C "${REMOTE_REPO}" checkout --detach "${GIT_SHA}"
+head="$(git -C "${REMOTE_REPO}" rev-parse HEAD)"
+if [[ "${head}" != "${GIT_SHA}" ]]; then
+    echo "error: clone HEAD ${head} is not ${GIT_SHA}" >&2
+    exit 1
+fi
+if [[ ! -d "${REMOTE_REPO}/src" ]]; then
+    echo "error: cloned repo is missing src/" >&2
+    exit 1
+fi
+if [[ ! -f "${REMOTE_REPO}/${CONFIG_PATH}" ]]; then
+    echo "error: cloned repo is missing ${CONFIG_PATH}" >&2
+    exit 1
+fi
+if [[ -f "${REMOTE_REPO}/.github/scripts/slack_parent.sh" ]]; then
+    chmod 755 "${REMOTE_REPO}/.github/scripts/slack_parent.sh"
+fi
+git -C "${REMOTE_REPO}" remote set-url origin "https://github.com/${CLONE_REPO}.git"
+unset LEROBOT_CLONE_TOKEN
+CLONE
 remote_parent_script=""
-if [[ -x "${parent_script}" ]]; then
-    scp "${SSH_OPTS[@]}" "${parent_script}" "${SSH_USER}@${ip}:~/slack_parent.sh" \
-        || die "copying slack_parent.sh to ${ip} failed"
-    ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "chmod 755 ~/slack_parent.sh" \
-        || die "preparing slack_parent.sh on ${ip} failed"
-    remote_parent_script="/home/ubuntu/slack_parent.sh"
+if ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "test -x ${REMOTE_REPO}/.github/scripts/slack_parent.sh"; then
+    remote_parent_script="${REMOTE_REPO}/.github/scripts/slack_parent.sh"
 fi
 
 log "training on ${ip}"
@@ -230,7 +269,7 @@ if [[ -z "${LAMBDA_WORKFLOW_URL:-}" ]]; then
 fi
 train_status=0
 ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
-    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") IMAGE_TAG=$(printf %q "${IMAGE_TAG}") SRC_DIR=/home/ubuntu/train-src CONFIG_PATH=/home/ubuntu/train.yaml LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") SLACK_MENTION=$(printf %q "${SLACK_MENTION:-}") SLACK_THREAD_TS=$(printf %q "${SLACK_THREAD_TS:-}") SLACK_PARENT_JSON=$(printf %q "${SLACK_PARENT_JSON:-}") SLACK_PARENT_SCRIPT=$(printf %q "${remote_parent_script}") bash -s -- --on-instance" \
+    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") IMAGE_TAG=$(printf %q "${IMAGE_TAG}") SRC_DIR=$(printf %q "${REMOTE_REPO}/src") CONFIG_PATH=$(printf %q "${REMOTE_REPO}/${CONFIG_PATH}") LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") SLACK_MENTION=$(printf %q "${SLACK_MENTION:-}") SLACK_THREAD_TS=$(printf %q "${SLACK_THREAD_TS:-}") SLACK_PARENT_JSON=$(printf %q "${SLACK_PARENT_JSON:-}") SLACK_PARENT_SCRIPT=$(printf %q "${remote_parent_script}") bash -s -- --on-instance" \
     < "${BASH_SOURCE[0]}" || train_status=$?
 if [[ "${train_status}" -eq 255 ]]; then
     die "ssh to ${ip} failed during training"

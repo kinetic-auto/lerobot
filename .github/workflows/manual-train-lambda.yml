@@ -1,10 +1,12 @@
 # Train on one Lambda GPU box and publish the run.
 #
-# Supertower checks out the dispatch ref and resolves a GPU instance. A failed
-# resolution stops the job before a box is launched and writes the job summary.
-# The last step copies the checkout aside and starts lambda_train.sh in tmux,
-# then exits. A green job means the handoff started. Training, Slack, publish,
-# and instance termination continue in that session.
+# Supertower sparsely checks out the dispatch ref and resolves a GPU instance.
+# A failed resolution stops the job before a box is launched and writes the job
+# summary. The last step copies the launch scripts and YAML aside and starts
+# lambda_train.sh in tmux, then exits. The instance clones this repo at GIT_SHA
+# with LEROBOT_CLONE_TOKEN. The Actions GITHUB_TOKEN is not used for that clone.
+# A green job means the handoff started. Training, Slack, publish, and instance
+# termination continue in that session.
 # Dispatch chooses the dataset, the filename, the ECR image tag, and an instance
 # type from the dropdown. The region is the closest one to AWS us-west-1 that
 # has that type. A sold-out type stops the job and posts the types that are free.
@@ -20,7 +22,10 @@
 #   gh secret set AWS_ACCESS_KEY_ID --repo kinetic-auto/lerobot
 #   gh secret set AWS_SECRET_ACCESS_KEY --repo kinetic-auto/lerobot
 #   gh secret set SLACK_BOT_TOKEN --repo kinetic-auto/lerobot
+#   gh secret set LEROBOT_CLONE_TOKEN --repo kinetic-auto/lerobot
 # SLACK_BOT_TOKEN is job environment for every train step.
+# LEROBOT_CLONE_TOKEN is the shared station classic PAT. It clones the repo
+# on the Lambda instance after handoff.
 
 name: (Manual) Train Lambda
 
@@ -85,6 +90,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/train
 
       - name: Resolve ref
         id: ref
@@ -277,6 +285,7 @@ jobs:
         id: handoff
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
+          LEROBOT_CLONE_TOKEN: ${{ secrets.LEROBOT_CLONE_TOKEN }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-west-1

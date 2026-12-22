@@ -23,6 +23,7 @@ from pathlib import Path
 _SCRIPT = Path(__file__).resolve().parents[2] / ".github" / "scripts" / "detach_lambda_train.sh"
 _SESSION = Path(__file__).resolve().parents[2] / ".github" / "scripts" / "session_name.sh"
 _SECRET = "super-secret-api-key"
+_CLONE_TOKEN = "ghp_clone_token_for_test"
 
 
 def _stub(path: Path, record: Path) -> None:
@@ -50,9 +51,6 @@ def _checkout(root: Path) -> Path:
     shutil.copy(_SESSION, scripts / "session_name.sh")
     (scripts / "lambda_train.sh").write_text("#!/bin/bash\nexit 0\n")
     (scripts / "lambda_cloud.sh").write_text("#!/bin/bash\nexit 0\n")
-    package = repo / "src" / "pkg"
-    package.mkdir(parents=True)
-    (package / "mod.py").write_text("x = 1\n")
     config = repo / ".github" / "train" / "example.yaml"
     config.parent.mkdir(parents=True)
     config.write_text("model: {}\n")
@@ -79,6 +77,7 @@ def test_detach_copies_the_job_and_starts_tmux_without_the_runner_id(tmp_path: P
             "CONFIG_NAME": "example.yaml",
             "RUNNER_TRACKING_ID": "track-1",
             "LAMBDA_CLOUD_API_KEY": _SECRET,
+            "LEROBOT_CLONE_TOKEN": _CLONE_TOKEN,
             "SLACK_MENTION": "<@U09GFTPC15J>",
             "HOME": str(tmp_path / "home"),
         }
@@ -98,10 +97,11 @@ def test_detach_copies_the_job_and_starts_tmux_without_the_runner_id(tmp_path: P
     assert (job / ".github" / "scripts" / "lambda_train.sh").is_file()
     assert (job / ".github" / "scripts" / "lambda_cloud.sh").is_file()
     assert (job / ".github" / "scripts" / "session_name.sh").is_file()
-    assert (job / "src" / "pkg" / "mod.py").read_text() == "x = 1\n"
+    assert not (job / "src").exists()
     assert (job / ".github" / "train" / "example.yaml").is_file()
     copied = "\n".join(path.read_text(errors="ignore") for path in job.rglob("*") if path.is_file())
     assert _SECRET not in copied
+    assert _CLONE_TOKEN not in copied
 
     argv = (record / "argv").read_bytes().split(b"\0")
     args = [item.decode() for item in argv if item]
@@ -113,6 +113,7 @@ def test_detach_copies_the_job_and_starts_tmux_without_the_runner_id(tmp_path: P
     assert "LAMBDA_TMUX_CMD=tmux -S " + str(socket) + " attach -t lerobot_example_99" in args
     assert "LEROBOT_SESSION_NAME=lerobot_example_99" in args
     assert any(item.startswith("LAMBDA_CLOUD_API_KEY=") for item in args)
+    assert f"LEROBOT_CLONE_TOKEN={_CLONE_TOKEN}" in args
     assert "SLACK_MENTION=<@U09GFTPC15J>" in args
     assert not any(item.startswith("LAMBDA_GITHUB_ACTOR=") for item in args)
     assert not any(item.startswith("RUNNER_TRACKING_ID=") for item in args)

@@ -4,8 +4,10 @@
 #
 #   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh list-types
 #   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh resolve
-#   # --instance-type defaults to auto: cheapest gpu_Nx_* pair for --gpus N,
-#   # then closest to AWS us-west-1. --gpus defaults to 1.
+#   # CLI default --instance-type is auto: cheapest gpu_Nx_* pair for --gpus N,
+#   # then the region closest to AWS us-west-1. --gpus defaults to 1.
+#   # The train workflow pins a type and leaves the region empty, so resolve
+#   # keeps that type and picks the closest region that has it.
 #   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh launch \
 #     --ssh-key-name <name>
 #   LAMBDA_CLOUD_API_KEY=... ./.github/scripts/lambda_cloud.sh status --instance-id <id>
@@ -347,13 +349,19 @@ append_no_capacity_summary() {
             elif $region != "" then
                 "Requested `\($type)` in `\($region)`."
             else
-                "Requested `\($type)`."
+                "Requested `\($type)`. The region is the closest one to AWS us-west-1 that still has this type."
             end
           ),
           "",
-          "No machine was launched. This check runs before the Slack setup message, so the channel stays quiet.",
+          "No machine was launched. This check runs before the Slack setup message.",
           "",
-          "Retry this GPU count later, or dispatch again with a count that still has capacity.",
+          (
+            if $type == "auto" or $type == "" then
+                "Retry this GPU count later, or dispatch again with a count that still has capacity."
+            else
+                "Retry this instance type later, or dispatch again with a type that still has capacity."
+            end
+          ),
           "",
           "### \($gpus)-GPU types checked",
           "",
@@ -386,8 +394,46 @@ append_no_capacity_summary() {
         ' <<<"${body}" >> "${GITHUB_STEP_SUMMARY}"
 }
 
+# Types with capacity, for the resolve-failure Slack thread.
+# One TSV row: type, description, price_cents_per_hour, regions.
+# No-op outside Actions. An empty file means the catalog was checked and
+# nothing in the 1, 2, or 4 GPU set is free.
+write_available_types() {
+    local body=$1
+    local dest="${LAMBDA_AVAILABLE_TSV:-}"
+    if [[ -z "${dest}" && -n "${RUNNER_TEMP:-}" ]]; then
+        dest="${RUNNER_TEMP}/lambda-available.tsv"
+    fi
+    [[ -n "${dest}" ]] || return 0
+    jq -r '
+        def cell:
+            tostring | gsub("[\\t\\n\\r]"; " ");
+        .data
+        | to_entries
+        | map(
+            .key as $key
+            | select($key | test("^gpu_[124]x_[a-z0-9_]+$"))
+            | .value as $entry
+            | ($entry.regions_with_capacity_available // []) as $regions
+            | select(($regions | length) > 0)
+            | {
+                gpus: ($key | capture("^gpu_(?<n>[0-9]+)x_").n | tonumber),
+                type: $key,
+                description: (($entry.instance_type.description // "") | cell),
+                price: (($entry.instance_type.price_cents_per_hour // "") | tostring | cell),
+                regions: ([$regions[].name] | join(", ") | cell)
+              }
+          )
+        | sort_by(.gpus, (.price | tonumber? // 999999), .type)
+        | .[]
+        | [.type, .description, .price, .regions]
+        | @tsv
+    ' <<<"${body}" > "${dest}"
+}
+
 die_no_candidate() {
     local body=$1
+    write_available_types "${body}"
     if [[ "${INSTANCE_TYPE}" != "auto" ]]; then
         if [[ "$(jq -r --arg type "${INSTANCE_TYPE}" '.data[$type] == null' <<<"${body}")" == "true" ]]; then
             die "instance type not offered: ${INSTANCE_TYPE}"

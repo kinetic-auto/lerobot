@@ -15,20 +15,17 @@
 # limitations under the License.
 """Slack-thread and TensorBoard monitor for offline training.
 
-The parent Slack message is the run title plus the user's inputs, and it is not
-edited. When ``SLACK_MENTION`` is set, that mention is the title suffix and the
-only mention in the thread. The first thread reply is the setup status. The
-instance updates that reply until training starts, including the error when
-setup fails. A crash after setup has passed is a separate thread reply. None
-of the thread replies mention the dispatcher.
-Model, data, training, and host config follow it. A divider precedes the model
-title and another follows the host table, so those four replies are the run's
-params, refs, and shortcuts. The last thread reply is the
-training status, ``icon status  |  progress  |  elapsed``, updated in place, and
-it carries the loss plot. Train and test losses are also written as TensorBoard
-scalars under ``{output_dir}/tensorboard``. The event file is written without
-the tensorboard package. A Slack or TensorBoard failure is logged and swallowed
-so training continues.
+The parent Slack message is the run title plus the user's inputs. A yellow,
+green, or red icon is the run status. ``SLACK_MENTION`` is in the title.
+An error is a block under the title. ``chat.update`` changes that title on
+the message this process posted and does not rebuild the inputs table.
+Model, data, training, and host config are thread replies. The model reply
+is the first thread block. A divider follows the host table. The last thread reply is
+the training status, ``icon status  |  progress  |  elapsed``, updated in
+place, and it carries the loss plot. Train and test losses are also written
+as TensorBoard scalars under ``{output_dir}/tensorboard``. The event file is
+written without the tensorboard package. A Slack or TensorBoard failure is
+logged and swallowed so training continues.
 """
 
 from __future__ import annotations
@@ -74,6 +71,14 @@ SECTION_ICONS = {
 }
 # Same separator as console visit alerts (``title  |  system  |  location``).
 _TITLE_SEP = "  |  "
+STATUS_IN_PROGRESS = "in progress"
+STATUS_DONE = "done"
+STATUS_ERROR = "error"
+_STATUS_ICONS = {
+    STATUS_IN_PROGRESS: ":large_yellow_circle:",
+    STATUS_DONE: ":large_green_circle:",
+    STATUS_ERROR: ":red_circle:",
+}
 _LossSeries = list[tuple[int, float]]
 # (key, value), (key, value, value_url), or
 # (key, value, value_url, key_url). An s3:// value is linked when value_url is omitted.
@@ -178,19 +183,6 @@ def _link_table_cell(url: str, text: str) -> dict[str, Any]:
     }
 
 
-def _code_table_cell(text: str) -> dict[str, Any]:
-    """A monospace code block. Used for the tmux attach command."""
-    return {
-        "type": "rich_text",
-        "elements": [
-            {
-                "type": "rich_text_preformatted",
-                "elements": [{"type": "text", "text": str(text)[:_TABLE_CELL_LIMIT]}],
-            }
-        ],
-    }
-
-
 def _value_table_cell(value: str, url: str | None) -> dict[str, Any]:
     """Plain text, or one link when the value is ``s3://`` or ``url`` is set."""
     if url:
@@ -208,7 +200,7 @@ def _kv_table_block(rows: list[MonitorRow]) -> dict[str, Any] | None:
     for row in rows:
         key, value, url, key_url = _row_parts(row)
         key_cell = _link_table_cell(key_url, key) if key_url else _raw_table_cell(key)
-        value_cell = _code_table_cell(value) if key == "tmux" else _value_table_cell(value, url)
+        value_cell = _value_table_cell(value, url)
         table_rows.append([key_cell, value_cell])
     return {
         "type": "table",
@@ -266,19 +258,23 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
 def _host_fields() -> dict[str, str]:
     """Machine that is training. Empty discovered values are omitted.
 
-    A Lambda run reports ``ubuntu@<ip>`` and the supertower tmux attach
-    command passed into the container. The guest hostname is the same address
-    as the public IP, so it is not a separate row. This does not use the
-    container id from ``socket.gethostname``.
+    A Lambda run reports the supertower commands that print the tmux
+    scrollback and SSH to the instance. Those two values are posted as code
+    blocks, not table cells. The guest hostname is the same address as the
+    public IP, so it is not a separate row. This does not use the container
+    id from ``socket.gethostname``.
     """
     host: dict[str, str] = {}
     if os.environ.get("LAMBDA_GPUS", "").strip():
+        tmux_cmd = os.environ.get("LAMBDA_TMUX_CMD", "").strip()
+        socket, session = _tmux_target(tmux_cmd)
+        if session:
+            host["logs"] = (
+                f"tmux -S {socket} capture-pane -p -t {session} -S -\ntmux -S {socket} attach -t {session}"
+            )
         ip = os.environ.get("LAMBDA_IP", "").strip()
         if ip:
-            host["ssh"] = f"ubuntu@{ip}"
-        tmux_cmd = os.environ.get("LAMBDA_TMUX_CMD", "").strip()
-        if tmux_cmd:
-            host["tmux"] = tmux_cmd
+            host["ssh"] = f"ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@{ip}"
     else:
         host["hostname"] = host_name()
     for env_name, label in (
@@ -291,6 +287,22 @@ def _host_fields() -> dict[str, str]:
     return host
 
 
+def _tmux_target(command: str) -> tuple[str, str]:
+    """Socket and session from ``tmux -S <socket> attach -t <session>``."""
+    parts = command.split()
+    socket = "/tmp/lerobot-tmux.sock"
+    session = ""
+    if "-S" in parts and parts.index("-S") + 1 < len(parts):
+        socket = parts[parts.index("-S") + 1]
+    if "-t" in parts and parts.index("-t") + 1 < len(parts):
+        session = parts[parts.index("-t") + 1]
+    return socket, session
+
+
+# Host values posted as their own code blocks. A table cell dropped the host reply.
+_HOST_COMMANDS = ("logs", "ssh")
+
+
 def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
     """Flat key/value view of the config sections."""
     rows: list[tuple[str, str]] = []
@@ -299,19 +311,67 @@ def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
     return rows
 
 
-def _workflow_heading() -> tuple[str, str]:
+def _clip_error(detail: str) -> str:
+    error = detail.strip()
+    if len(error) > 1500:
+        return error[:1499] + "…"
+    return error
+
+
+def _workflow_heading(status: str = STATUS_IN_PROGRESS) -> tuple[str, str]:
     """Plain title and the heading ``_heading_block`` bolds.
 
-    ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is set.
-    ``SLACK_MENTION`` follows the word and is the only mention in the thread.
+    The icon is the status. ``LAMBDA_TRAIN`` links to the Actions job when
+    ``LAMBDA_WORKFLOW_URL`` is set. ``SLACK_MENTION`` follows the name.
     """
-    mention = slack_mention()
-    suffix = f" {mention}" if mention else ""
-    title = f"LAMBDA_TRAIN{suffix}"
+    icon = _STATUS_ICONS.get(status, _STATUS_ICONS[STATUS_IN_PROGRESS])
+    label = "LAMBDA_TRAIN"
     url = os.environ.get("LAMBDA_WORKFLOW_URL", "").strip()
-    if not url:
-        return title, title
-    return f"{title} {url}", f"<{url}|LAMBDA_TRAIN>{suffix}"
+    linked = f"<{url}|{label}>" if url else label
+    mention = slack_mention()
+    plain = f"{icon} {label}"
+    heading = f"{icon} {linked}"
+    if mention:
+        plain = f"{plain} {mention}"
+        heading = f"{heading} {mention}"
+    if url:
+        plain = f"{plain} {url}"
+    return plain, heading
+
+
+def replace_parent_heading(
+    text: str,
+    blocks: list[dict[str, Any]],
+    status: str,
+    detail: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    """New icon on a parent this process already posted.
+
+    The inputs table stays as posted. An error replaces the block under the
+    title. A non-error update removes that block.
+    """
+    plain, heading = _workflow_heading(status)
+    lines = text.split("\n")
+    updated = list(blocks)
+    if len(updated) > 1 and isinstance(updated[-1], dict) and updated[-1].get("type") == "section":
+        previous = ""
+        payload = updated[-1].get("text")
+        if isinstance(payload, dict):
+            previous = str(payload.get("text") or "")
+        updated = updated[:-1]
+        if previous and lines and lines[-1] == previous:
+            lines = lines[:-1]
+    if lines:
+        lines[0] = plain
+    else:
+        lines = [plain]
+    if updated and isinstance(updated[0], dict) and updated[0].get("type") == "section":
+        updated[0] = _heading_block(heading)
+    error = _clip_error(detail) if status == STATUS_ERROR else ""
+    if error:
+        lines.append(error)
+        updated.append({"type": "section", "text": {"type": "mrkdwn", "text": error}})
+    return "\n".join(lines), updated
 
 
 def git_ref_row(git_ref: str, git_sha: str = "") -> tuple[str, str, str, str]:
@@ -349,25 +409,31 @@ def build_inputs_message(
     *,
     dataset: str,
     git_ref: str,
-    gpus: str,
     config: str,
+    instance_type: str = "",
     git_sha: str = "",
+    status: str = STATUS_IN_PROGRESS,
+    detail: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Parent message: title plus the inputs that selected this run.
+    """Parent message: icon title, the inputs that selected this run, then an error.
 
     ``dataset`` is linked when it is an ``s3://`` URI. A branch ``ref`` value
     links to the branch on GitHub; the key links to the resolved commit when
-    known. ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL``
-    is set. ``SLACK_MENTION`` is the title suffix. Thread replies do not
-    repeat it.
+    known. ``instance_type`` is the dispatcher selection, omitted when empty.
+    ``LAMBDA_TRAIN`` links to the Actions job when ``LAMBDA_WORKFLOW_URL`` is
+    set. The icon is ``in progress``, ``done``, or ``error``. ``SLACK_MENTION``
+    is in the title. An error is the block under the title. Thread replies do
+    not repeat the mention.
     """
-    plain, heading = _workflow_heading()
+    plain, heading = _workflow_heading(status)
     fields: list[MonitorRow] = [
         ("ds", dataset),
         git_ref_row(git_ref, git_sha),
-        ("gpus", gpus),
-        ("config", config),
     ]
+    chosen = instance_type.strip()
+    if chosen:
+        fields.append(("instance", chosen))
+    fields.append(("config", config))
     lines = [
         plain,
         *[f"{key}: {value}" for key, value, _url, _key_url in (_row_parts(row) for row in fields)],
@@ -376,31 +442,16 @@ def build_inputs_message(
     table = _kv_table_block(fields)
     if table:
         blocks.append(table)
+    error = _clip_error(detail) if status == STATUS_ERROR else ""
+    if error:
+        lines.append(error)
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": error}})
     return "\n".join(lines), blocks
 
 
 def build_status_message(status: str, detail: str) -> tuple[str, list[dict[str, Any]]]:
     """One line: ``:bar_chart: status  |  detail``."""
     line = _TITLE_SEP.join([f"{SECTION_ICONS['monitor']} {status}", detail])
-    return line, [_heading_block(line)]
-
-
-def build_setup_status_message(status: str, detail: str) -> tuple[str, list[dict[str, Any]]]:
-    """First thread reply: green or red icon, then ``setup status  |  detail``.
-
-    ``failed`` is the error state and uses a red circle. Every other status is
-    no error and uses a green circle. ``detail`` is the current step, or the
-    error text when setup fails. This reply is not the training progress line
-    and does not carry the loss plot or the dispatcher mention.
-    """
-    text = detail.strip()
-    if len(text) > 1500:
-        text = text[:1499] + "…"
-    icon = ":red_circle:" if status == "failed" else ":large_green_circle:"
-    parts = [f"{icon} setup {status}"]
-    if text:
-        parts.append(text)
-    line = _TITLE_SEP.join(parts)
     return line, [_heading_block(line)]
 
 
@@ -411,11 +462,21 @@ def build_kv_message(icon_key: str, fields: dict[str, str]) -> tuple[str, list[d
     ``build_monitor_message`` instead of this table.
     """
     heading = f"{SECTION_ICONS[icon_key]} {icon_key.upper()}"
-    lines = [heading, *[f"{key}: {value}" for key, value in fields.items()]]
+    commands = [(key, fields[key]) for key in _HOST_COMMANDS if key in fields]
+    table_fields = [(key, value) for key, value in fields.items() if key not in _HOST_COMMANDS]
+    lines = [heading, *[f"{key}: {value}" for key, value in table_fields]]
     blocks: list[dict[str, Any]] = [_heading_block(heading)]
-    table = _kv_table_block(list(fields.items()))
+    table = _kv_table_block(table_fields)
     if table:
         blocks.append(table)
+    for key, value in commands:
+        lines.append(f"{key}:\n{value}")
+        blocks.append(
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": f"*{key}*\n```{value}```"},
+            }
+        )
     return "\n".join(lines), blocks
 
 
@@ -424,18 +485,19 @@ def build_parent_message(cfg: TrainPipelineConfig) -> tuple[str, list[dict[str, 
 
     A Lambda run posts this on the instance before training starts. The
     dataset is the local root or repo id. The ref is ``LAMBDA_GIT_REF``; the
-    key links to ``LAMBDA_GIT_SHA`` when that is a full commit. GPU count and
-    config name come from ``LAMBDA_GPUS`` and ``LAMBDA_CONFIG_NAME``.
+    key links to ``LAMBDA_GIT_SHA`` when that is a full commit. The instance
+    type is ``LAMBDA_GPU_MODEL``, the type the dispatcher selected. The config
+    name comes from ``LAMBDA_CONFIG_NAME``.
     """
     dataset = str(cfg.dataset.root) if cfg.dataset.root else str(cfg.dataset.repo_id)
     git_ref = os.environ.get("LAMBDA_GIT_REF", "").strip() or "unknown"
     git_sha = os.environ.get("LAMBDA_GIT_SHA", "").strip()
-    gpus = os.environ.get("LAMBDA_GPUS", "").strip() or "1"
+    instance_type = os.environ.get("LAMBDA_GPU_MODEL", "").strip()
     config = os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or "n/a"
     return build_inputs_message(
         dataset=dataset,
         git_ref=git_ref,
-        gpus=gpus,
+        instance_type=instance_type,
         config=config,
         git_sha=git_sha,
     )
@@ -471,21 +533,6 @@ def build_monitor_message(status: str, progress: str, elapsed: str) -> tuple[str
     replaces the monitor key/value table and does not mention the dispatcher.
     """
     line = _TITLE_SEP.join([f"{SECTION_ICONS['monitor']} {status}", progress, elapsed])
-    return line, [_heading_block(line)]
-
-
-def build_training_failed_message(detail: str) -> tuple[str, list[dict[str, Any]]]:
-    """Thread reply when training crashes after setup has passed.
-
-    The setup line stays ``passed``. This reply does not mention the dispatcher.
-    """
-    text = detail.strip()
-    if len(text) > 1500:
-        text = text[:1499] + "…"
-    parts = [":red_circle: training failed"]
-    if text:
-        parts.append(text)
-    line = _TITLE_SEP.join(parts)
     return line, [_heading_block(line)]
 
 
@@ -691,9 +738,9 @@ class TrainMonitor:
     def start(self, step: int = 0) -> None:
         """Open TensorBoard, mark setup passed, post config, then the training status.
 
-        ``SLACK_THREAD_TS`` means supertower already posted the parent and the
-        setup reply. That reply is marked passed and is not used for the loss
-        plot. The training status is a new last reply.
+        ``SLACK_THREAD_TS`` means the parent is already posted. Config replies
+        and the training status are still posted under it. The parent title
+        is not the progress line.
         """
         self._open_writer()
         if self.cfg.resume:
@@ -778,25 +825,7 @@ class TrainMonitor:
         return True
 
     def _mark_setup_passed(self) -> None:
-        text, blocks = build_setup_status_message("passed", "training started")
-        if self.setup_ts:
-            self._update(text, blocks, ts=self.setup_ts)
-        else:
-            self._post_setup(text, blocks)
         self._write_setup_sentinel()
-
-    def _post_setup(self, text: str, blocks: list[dict[str, Any]]) -> None:
-        if not self.thread_ts:
-            return
-        response = self._post(text, blocks, thread_ts=self.thread_ts)
-        if response is None:
-            return
-        setup_ts = response.get("ts")
-        if not setup_ts:
-            logger.warning("Slack setup reply did not return a timestamp.")
-            return
-        self.setup_ts = str(setup_ts)
-        self._write_thread()
 
     def _write_setup_sentinel(self) -> None:
         path = os.environ.get(SETUP_SENTINEL_ENV, "").strip()
@@ -830,9 +859,6 @@ class TrainMonitor:
             if not self.thread_ts:
                 return
             fallback, blocks = build_kv_message(icon_key, fields)
-            if index == 0:
-                blocks.insert(0, {"type": "divider"})
-                fallback = f"---\n{fallback}"
             if index == last:
                 blocks.append({"type": "divider"})
                 fallback = f"{fallback}\n---"

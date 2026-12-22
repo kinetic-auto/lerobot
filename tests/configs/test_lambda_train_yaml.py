@@ -33,6 +33,8 @@ import yaml
 from lerobot.configs.lambda_train import (
     _fail_setup_unless_passed,
     _launch_training,
+    _note_models_s3,
+    _open_slack,
     _publish,
     _run_on_instance,
     _setup_failure_detail,
@@ -251,21 +253,43 @@ def test_setup_failure_detail_for_accelerate_exit():
     assert _setup_failure_detail(SystemExit(1)) == "training exited (1)"
 
 
-def test_fail_setup_skips_when_sentinel_exists(monkeypatch, tmp_path: Path):
+def test_open_slack_keeps_the_runner_parent(monkeypatch):
+    from lerobot.scripts import slack_alert
+
+    slack_alert._posted.clear()
+    parent = {
+        "ts": "1710000000.000100",
+        "channel": "C1",
+        "text": ":large_yellow_circle: LAMBDA_TRAIN\nds: s3://bucket/set/",
+        "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "*title*"}}, {"type": "table"}],
+    }
+    monkeypatch.setenv("SLACK_THREAD_TS", "1710000000.000100")
+    monkeypatch.setenv("SLACK_PARENT_JSON", json.dumps(parent))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_CHANNEL", "C1")
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("must not post a second parent")
+
+    monkeypatch.setattr("lerobot.scripts.slack_alert.post_inputs", fail)
+    assert _open_slack("s3://bucket/set/", "quick-example.yaml") == "1710000000.000100"
+    assert slack_alert._posted["1710000000.000100"][1][1]["type"] == "table"
+
+
+def test_fail_setup_updates_the_parent_when_sentinel_exists(monkeypatch, tmp_path: Path):
     sentinel = tmp_path / "setup_passed"
     sentinel.write_text("passed\n")
     monkeypatch.setenv("LAMBDA_SETUP_SENTINEL", str(sentinel))
-    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("SLACK_CHANNEL", raising=False)
-    calls: list[tuple[str, str, str, str]] = []
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_CHANNEL", "C1")
+    calls: list[tuple[str, str, str]] = []
 
-    def fake_slack(thread_ts, setup_ts, status, detail):
-        calls.append((thread_ts, setup_ts, status, detail))
-        return setup_ts
+    def fake_update(**kwargs):
+        calls.append((kwargs["message_ts"], kwargs["status"], kwargs["detail"]))
 
-    monkeypatch.setattr("lerobot.configs.lambda_train._slack", fake_slack)
+    monkeypatch.setattr("lerobot.scripts.slack_alert.update_run_status", fake_update)
     _fail_setup_unless_passed("thread", "setup", "accelerate launch failed (1)")
-    assert calls == []
+    assert calls == [("thread", "error", "accelerate launch failed (1)")]
 
 
 def test_accelerate_launch_failure_marks_setup_failed(monkeypatch, tmp_path: Path):
@@ -278,7 +302,7 @@ def test_accelerate_launch_failure_marks_setup_failed(monkeypatch, tmp_path: Pat
     monkeypatch.setenv("LAMBDA_CONFIG_NAME", "quick-example.yaml")
     monkeypatch.delenv("LAMBDA_SETUP_SENTINEL", raising=False)
 
-    status_calls: list[tuple[str, str]] = []
+    status_calls: list[tuple[str, str, str]] = []
 
     class Spec:
         dataset_s3 = "s3://bucket/datasets/set/"
@@ -294,15 +318,14 @@ def test_accelerate_launch_failure_marks_setup_failed(monkeypatch, tmp_path: Pat
             )
 
     monkeypatch.setattr("lerobot.configs.lambda_train.load_lambda_train_spec", lambda _path: Spec())
-    monkeypatch.setattr("lerobot.configs.lambda_train._open_slack", lambda *_a, **_k: ("thread", "setup"))
+    monkeypatch.setattr("lerobot.configs.lambda_train._open_slack", lambda *_a, **_k: "thread")
     monkeypatch.setattr("lerobot.configs.lambda_train._sync_dataset", lambda *_a, **_k: None)
     monkeypatch.setattr("lerobot.configs.lambda_train._validate_dataset", lambda *_a, **_k: None)
 
-    def fake_slack(thread_ts, setup_ts, status, detail):
-        status_calls.append((status, detail))
-        return setup_ts
+    def fake_status(thread_ts, status, detail):
+        status_calls.append((thread_ts, status, detail))
 
-    monkeypatch.setattr("lerobot.configs.lambda_train._slack", fake_slack)
+    monkeypatch.setattr("lerobot.configs.lambda_train._set_parent_status", fake_status)
     monkeypatch.setattr(
         "lerobot.configs.lambda_train.subprocess.run",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(["accelerate"], 1),
@@ -311,9 +334,47 @@ def test_accelerate_launch_failure_marks_setup_failed(monkeypatch, tmp_path: Pat
     with pytest.raises(SystemExit, match="accelerate launch failed \\(1\\)"):
         _run_on_instance(str(tmp_path / "train.yaml"))
 
-    assert ("running", "validating the dataset") in status_calls
-    assert ("running", "starting training") in status_calls
-    assert ("failed", "accelerate launch failed (1)") in status_calls
+    assert status_calls == [("thread", "error", "accelerate launch failed (1)")]
+
+
+def test_publish_success_marks_the_parent_done(monkeypatch, tmp_path: Path):
+    dataset_root = tmp_path / "datasets" / "set"
+    dataset_root.mkdir(parents=True)
+    (dataset_root / "meta").mkdir()
+    (dataset_root / "meta" / "info.json").write_text("{}")
+    monkeypatch.setenv("LAMBDA_DATASET_S3", "s3://bucket/datasets/set/")
+    monkeypatch.setenv("LAMBDA_GPUS", "1")
+    monkeypatch.setenv("LAMBDA_CONFIG_NAME", "quick-example.yaml")
+
+    status_calls: list[tuple[str, str, str]] = []
+
+    class Spec:
+        dataset_s3 = "s3://bucket/datasets/set/"
+
+        def __init__(self):
+            from types import SimpleNamespace
+
+            self.cfg = SimpleNamespace(
+                job_name="",
+                dataset=SimpleNamespace(root=str(dataset_root)),
+                dataset_name="set",
+                policy=SimpleNamespace(type="act"),
+            )
+
+    def fake_status(thread_ts, status, detail):
+        status_calls.append((thread_ts, status, detail))
+
+    monkeypatch.setattr("lerobot.configs.lambda_train.load_lambda_train_spec", lambda _path: Spec())
+    monkeypatch.setattr("lerobot.configs.lambda_train._open_slack", lambda *_a, **_k: "thread")
+    monkeypatch.setattr("lerobot.configs.lambda_train._sync_dataset", lambda *_a, **_k: None)
+    monkeypatch.setattr("lerobot.configs.lambda_train._validate_dataset", lambda *_a, **_k: None)
+    monkeypatch.setattr("lerobot.configs.lambda_train._launch_training", lambda *_a, **_k: None)
+    monkeypatch.setattr("lerobot.configs.lambda_train._publish", lambda *_a, **_k: None)
+    monkeypatch.setattr("lerobot.configs.lambda_train._set_parent_status", fake_status)
+
+    _run_on_instance(str(tmp_path / "train.yaml"))
+
+    assert status_calls == [("thread", "done", "")]
 
 
 def test_training_crash_after_setup_posts_a_thread_reply(monkeypatch, tmp_path: Path):
@@ -329,9 +390,10 @@ def test_training_crash_after_setup_posts_a_thread_reply(monkeypatch, tmp_path: 
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
     monkeypatch.setenv("SLACK_CHANNEL", "C1")
     monkeypatch.setenv("SLACK_MENTION", "<@U09GFTPC15J>")
+    monkeypatch.delenv("SLACK_THREAD_TS", raising=False)
+    monkeypatch.delenv("SLACK_PARENT_JSON", raising=False)
 
-    status_calls: list[tuple[str, str]] = []
-    seen: dict[str, object] = {}
+    calls: list[dict[str, object]] = []
 
     class Spec:
         dataset_s3 = "s3://bucket/datasets/set/"
@@ -354,35 +416,45 @@ def test_training_crash_after_setup_posts_a_thread_reply(monkeypatch, tmp_path: 
             return False
 
     def fake_urlopen(request, timeout=0):
-        seen["body"] = json.loads(request.data.decode())
+        del timeout
+        calls.append({"url": request.full_url, "body": json.loads(request.data.decode())})
         return _Response(b'{"ok": true, "ts": "1710000000.000300"}')
-
-    def fake_slack(thread_ts, setup_ts, status, detail):
-        status_calls.append((status, detail))
-        return setup_ts
 
     def launch(_config_path, _gpus):
         sentinel.write_text("passed\n")
         raise RuntimeError("training crashed")
 
+    from lerobot.scripts import slack_alert
+
+    slack_alert._posted.clear()
+    monkeypatch.setenv("LAMBDA_GPU_MODEL", "gpu_1x_a10")
+    monkeypatch.setenv("LAMBDA_GIT_REF", "patch/instance-type-selection")
     monkeypatch.setattr("lerobot.configs.lambda_train.load_lambda_train_spec", lambda _path: Spec())
-    monkeypatch.setattr("lerobot.configs.lambda_train._open_slack", lambda *_a, **_k: ("thread", "setup"))
     monkeypatch.setattr("lerobot.configs.lambda_train._sync_dataset", lambda *_a, **_k: None)
     monkeypatch.setattr("lerobot.configs.lambda_train._validate_dataset", lambda *_a, **_k: None)
-    monkeypatch.setattr("lerobot.configs.lambda_train._slack", fake_slack)
     monkeypatch.setattr("lerobot.configs.lambda_train._launch_training", launch)
     monkeypatch.setattr("lerobot.scripts.slack_alert.urllib.request.urlopen", fake_urlopen)
 
     with pytest.raises(SystemExit, match="training crashed"):
         _run_on_instance(str(tmp_path / "train.yaml"))
 
-    assert ("failed", "training crashed") not in status_calls
-    body = seen["body"]
+    assert [call["url"] for call in calls] == [
+        "https://slack.com/api/chat.postMessage",
+        "https://slack.com/api/chat.update",
+    ]
+    posted = calls[0]["body"]
+    body = calls[1]["body"]
+    assert isinstance(posted, dict)
     assert isinstance(body, dict)
-    assert body["thread_ts"] == "thread"
+    assert body["ts"] == "1710000000.000300"
+    assert "thread_ts" not in body
     assert body["channel"] == "C1"
-    assert body["text"] == ":red_circle: training failed  |  training crashed"
-    assert "<@" not in body["text"]
+    assert body["blocks"][1:-1] == posted["blocks"][1:]
+    assert "instance: gpu_1x_a10" in body["text"]
+    assert body["text"].startswith(":red_circle: LAMBDA_TRAIN <@U09GFTPC15J>")
+    assert body["blocks"][0]["text"]["text"].endswith("<@U09GFTPC15J>*")
+    assert " | " not in body["blocks"][0]["text"]["text"]
+    assert body["blocks"][-1]["text"]["text"] == "training crashed"
 
 
 def test_checkpoint_s3_uri_uses_the_step_name():
@@ -437,6 +509,13 @@ def test_failed_checkpoint_upload_is_logged(monkeypatch, tmp_path: Path, caplog)
         submit_checkpoint_upload(checkpoint)
         finish_checkpoint_uploads()
     assert "checkpoint upload failed (1)" in caplog.text
+
+
+def test_note_models_s3_writes_the_publish_prefix(tmp_path: Path, monkeypatch):
+    note = tmp_path / "models_s3"
+    monkeypatch.setattr("lerobot.configs.lambda_train._MODELS_S3_NOTE", note)
+    _note_models_s3("s3://bucket/models/act/run")
+    assert note.read_text() == "s3://bucket/models/act/run/"
 
 
 def test_publish_excludes_checkpoints(monkeypatch, tmp_path: Path):

@@ -41,7 +41,7 @@ on:
         type: string
         required: true
       instance_type:
-        description: Lambda instance type. The region is chosen at run time.
+        description: Lambda instance type for [1,2,4] GPUs. 8 GPU types are not included. The region is chosen at run time.
         type: choice
         required: true
         options:

@@ -169,8 +169,9 @@ def test_resolve_failure_posts_the_mention_and_available_types(tmp_path: Path):
     assert "exited before" not in parent["text"]
     assert thread["thread_ts"] == "1700000000.000100"
     assert thread["text"] == "Instance types with capacity"
-    rows = thread["blocks"][0]["rows"]
-    assert rows[0][0]["text"] == "Instance"
+    assert thread["blocks"][0]["text"]["text"] == "*Instance types with capacity*"
+    rows = thread["blocks"][1]["rows"]
+    assert rows[0][0]["text"] == "Instance [1,2,4]"
     assert [cell["text"] for cell in rows[1]] == [
         "gpu_1x_a10",
         "A10 (24 GB)",

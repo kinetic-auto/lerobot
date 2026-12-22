@@ -102,33 +102,39 @@ available_message() {
           else
             {
                 text: "Instance types with capacity",
-                blocks: [{
-                    type: "table",
-                    column_settings: [
-                        {is_wrapped: true},
-                        {is_wrapped: true},
-                        {is_wrapped: true},
-                        {is_wrapped: true}
-                    ],
-                    rows: (
-                        [
+                blocks: [
+                    {
+                        type: "section",
+                        text: {type: "mrkdwn", text: "*Instance types with capacity*"}
+                    },
+                    {
+                        type: "table",
+                        column_settings: [
+                            {is_wrapped: true},
+                            {is_wrapped: true},
+                            {is_wrapped: true},
+                            {is_wrapped: true}
+                        ],
+                        rows: (
                             [
-                                raw("Instance"),
-                                raw("Description"),
-                                raw("Price"),
-                                raw("Regions")
+                                [
+                                    raw("Instance [1,2,4]"),
+                                    raw("Description"),
+                                    raw("Price"),
+                                    raw("Regions")
+                                ]
+                            ] + [
+                                .[]
+                                | [
+                                    raw(.[0]),
+                                    raw(.[1]),
+                                    raw(.[2] | money),
+                                    raw(.[3])
+                                ]
                             ]
-                        ] + [
-                            .[]
-                            | [
-                                raw(.[0]),
-                                raw(.[1]),
-                                raw(.[2] | money),
-                                raw(.[3])
-                            ]
-                        ]
-                    )
-                }]
+                        )
+                    }
+                ]
             }
           end
     ' "${path}"

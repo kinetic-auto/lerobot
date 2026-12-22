@@ -930,11 +930,6 @@ def train(cfg: TrainPipelineConfig):
             monitor = TrainMonitor(cfg)
             monitor.start(step)
 
-    # TEMPORARY: branch Slack check. Remove after the red parent is confirmed.
-    # Gated so local train() tests do not raise. The Lambda container sets LAMBDA_GPUS.
-    if os.environ.get("LAMBDA_GPUS", "").strip():
-        raise RuntimeError("injected: data preprocessor failed")
-
     try:
         for _ in range(step, cfg.steps):
             step_start = time.perf_counter()

@@ -29,6 +29,7 @@ SSH_USER="ubuntu"
 SSH_KEY_NAME="supertower"
 SSH_WAIT_SECONDS=1200
 REMOTE_DATA_ROOT="/var/tmp/lerobot"
+REMOTE_REPO="/home/ubuntu/lerobot"
 ECR_REGISTRY="793453186550.dkr.ecr.us-west-1.amazonaws.com"
 IMAGE_TAG="${IMAGE_TAG:-latest}"
 # TEMPORARY: this branch posts to the test channel. Restore C0CLNAGR3H8 before merge.
@@ -36,8 +37,8 @@ SLACK_CHANNEL="C0C3H5G3ZAL"
 
 die() {
     echo "error: $*" >&2
-    local script="${SLACK_PARENT_SCRIPT:-}"
-    if [[ -z "${script}" && -n "${BASH_SOURCE[0]:-}" && "${BASH_SOURCE[0]}" != bash ]]; then
+    local script=""
+    if [[ -n "${BASH_SOURCE[0]:-}" && "${BASH_SOURCE[0]}" != bash ]]; then
         script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/slack_parent.sh"
     fi
     if [[ -n "${script}" && -x "${script}" ]]; then
@@ -84,13 +85,19 @@ on_instance() {
     if ! groups | grep -qw docker; then
         sudo adduser "$(id -un)" docker
     fi
+    [[ -n "${CONFIG_PATH:-}" && "${CONFIG_PATH}" != /* && "${CONFIG_PATH}" != *..* ]] || \
+        die "CONFIG_PATH must be a relative path inside the clone"
+    local src_dir="${REMOTE_REPO}/src"
+    local config_file="${REMOTE_REPO}/${CONFIG_PATH}"
+    [[ -d "${src_dir}" ]] || die "cloned repo is missing src/"
+    [[ -f "${config_file}" ]] || die "cloned repo is missing ${CONFIG_PATH}"
     sudo mkdir -p "${REMOTE_DATA_ROOT}/model_zoo"
     sudo chown -R "$(id -un):$(id -gn)" "${REMOTE_DATA_ROOT}"
 
     log "logging in to ${ECR_REGISTRY}"
     sg docker -c "bash -c 'aws ecr get-login-password --region ${AWS_DEFAULT_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}'" \
         || die "ecr login failed"
-    sg docker -c "docker pull ${ECR_IMAGE} && docker tag ${ECR_IMAGE} lerobot-train:latest" \
+    sg docker -c "docker pull ${ECR_IMAGE}" \
         || die "image pull failed"
 
     log "running training container"
@@ -101,8 +108,8 @@ on_instance() {
     sg docker -c "docker run --rm --gpus all --shm-size=16g \
         -v ${REMOTE_DATA_ROOT}:/data \
         -v ${REMOTE_DATA_ROOT}/model_zoo:/lerobot/model_zoo \
-        -v ${SRC_DIR}:/lerobot/src:ro \
-        -v ${CONFIG_PATH}:/config/train.yaml:ro \
+        -v ${src_dir}:/lerobot/src:ro \
+        -v ${config_file}:/config/train.yaml:ro \
         -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
         -e LAMBDA_REGION -e LAMBDA_GPUS -e LAMBDA_GPU_MODEL -e LAMBDA_DATASET_S3 \
         -e LAMBDA_GIT_REF -e LAMBDA_GIT_SHA -e LAMBDA_RESOLVED_REF -e LAMBDA_CONFIG_NAME \
@@ -112,7 +119,7 @@ on_instance() {
         -e LAMBDA_SETUP_SENTINEL=/data/setup_passed \
         -e LAMBDA_SLACK_REPORTED=/data/slack_reported \
         -w /lerobot \
-        lerobot-train:latest \
+        ${ECR_IMAGE} \
         python -m lerobot.configs.lambda_train /config/train.yaml" || status=$?
     if [[ "${status}" -ne 0 && ! -f "${REMOTE_DATA_ROOT}/slack_reported" ]]; then
         die "training container failed"
@@ -212,7 +219,6 @@ while true; do
     sleep 15
 done
 
-REMOTE_REPO="/home/ubuntu/lerobot"
 CLONE_REPO="${GITHUB_REPOSITORY:-kinetic-auto/lerobot}"
 log "cloning ${CLONE_REPO} at ${GIT_SHA} onto ${ip}"
 ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
@@ -252,16 +258,17 @@ if [[ ! -f "${REMOTE_REPO}/${CONFIG_PATH}" ]]; then
     echo "error: cloned repo is missing ${CONFIG_PATH}" >&2
     exit 1
 fi
+if [[ ! -f "${REMOTE_REPO}/.github/scripts/lambda_train.sh" ]]; then
+    echo "error: cloned repo is missing .github/scripts/lambda_train.sh" >&2
+    exit 1
+fi
+chmod 755 "${REMOTE_REPO}/.github/scripts/lambda_train.sh"
 if [[ -f "${REMOTE_REPO}/.github/scripts/slack_parent.sh" ]]; then
     chmod 755 "${REMOTE_REPO}/.github/scripts/slack_parent.sh"
 fi
 git -C "${REMOTE_REPO}" remote set-url origin "https://github.com/${CLONE_REPO}.git"
 unset LEROBOT_CLONE_TOKEN
 CLONE
-remote_parent_script=""
-if ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "test -x ${REMOTE_REPO}/.github/scripts/slack_parent.sh"; then
-    remote_parent_script="${REMOTE_REPO}/.github/scripts/slack_parent.sh"
-fi
 
 log "training on ${ip}"
 if [[ -z "${LAMBDA_WORKFLOW_URL:-}" ]]; then
@@ -269,8 +276,8 @@ if [[ -z "${LAMBDA_WORKFLOW_URL:-}" ]]; then
 fi
 train_status=0
 ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
-    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") IMAGE_TAG=$(printf %q "${IMAGE_TAG}") SRC_DIR=$(printf %q "${REMOTE_REPO}/src") CONFIG_PATH=$(printf %q "${REMOTE_REPO}/${CONFIG_PATH}") LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") SLACK_MENTION=$(printf %q "${SLACK_MENTION:-}") SLACK_THREAD_TS=$(printf %q "${SLACK_THREAD_TS:-}") SLACK_PARENT_JSON=$(printf %q "${SLACK_PARENT_JSON:-}") SLACK_PARENT_SCRIPT=$(printf %q "${remote_parent_script}") bash -s -- --on-instance" \
-    < "${BASH_SOURCE[0]}" || train_status=$?
+    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") IMAGE_TAG=$(printf %q "${IMAGE_TAG}") CONFIG_PATH=$(printf %q "${CONFIG_PATH}") LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") SLACK_MENTION=$(printf %q "${SLACK_MENTION:-}") SLACK_THREAD_TS=$(printf %q "${SLACK_THREAD_TS:-}") SLACK_PARENT_JSON=$(printf %q "${SLACK_PARENT_JSON:-}") $(printf %q "${REMOTE_REPO}/.github/scripts/lambda_train.sh") --on-instance" \
+    || train_status=$?
 if [[ "${train_status}" -eq 255 ]]; then
     die "ssh to ${ip} failed during training"
 fi

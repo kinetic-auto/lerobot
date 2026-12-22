@@ -174,6 +174,7 @@ def test_workflow_posts_after_the_checks_and_reports_a_later_failure():
         "Check dataset and yaml",
         "Require image",
         "Post Slack parent",
+        "Clean stale tmux sessions",
         "Hand off train",
         "Notify post-select failure",
     ]

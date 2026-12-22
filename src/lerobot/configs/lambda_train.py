@@ -68,6 +68,7 @@ _SLACK_CHANNEL = "C0C3H5G3ZAL"
 logger = logging.getLogger(__name__)
 _checkpoint_uploads: ThreadPoolExecutor | None = None
 _checkpoint_upload_lock = threading.Lock()
+_MODELS_S3_NOTE = Path("/data/models_s3")
 
 
 @dataclass
@@ -242,6 +243,7 @@ def _run_on_instance(config_path: str) -> None:
     stamp = run_stamp(datetime.now(timezone.utc))
     models_s3 = models_s3_uri(spec, stamp, name)
     os.environ["LAMBDA_MODELS_S3"] = models_s3
+    _note_models_s3(models_s3)
     os.environ.setdefault("SLACK_CHANNEL", _SLACK_CHANNEL)
     gpus = os.environ.get("LAMBDA_GPUS", "1").strip()
     thread_ts = _open_slack(spec.dataset_s3, config_name)
@@ -264,6 +266,16 @@ def _run_on_instance(config_path: str) -> None:
         _fail_setup_unless_passed(thread_ts, "", _setup_failure_detail(exc))
         raise
     _set_parent_status(thread_ts, "done", "")
+
+
+def _note_models_s3(models_s3: str) -> None:
+    """Write the publish prefix so the host can upload the instance log beside it."""
+    dest = models_s3 if models_s3.endswith("/") else f"{models_s3}/"
+    try:
+        if _MODELS_S3_NOTE.parent.is_dir():
+            _MODELS_S3_NOTE.write_text(dest)
+    except OSError:
+        return
 
 
 def _note_slack_reported() -> None:

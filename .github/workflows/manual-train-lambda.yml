@@ -2,7 +2,8 @@
 #
 # Supertower sparsely checks out the dispatch ref and resolves a GPU instance.
 # A failed resolution stops the job before a box is launched and writes the job
-# summary. The last step copies the launch scripts and YAML aside and starts
+# summary. Before handoff, stale Lambda tmux sessions older than 20 days are
+# removed. The last step copies the launch scripts and YAML aside and starts
 # lambda_train.sh in tmux, then exits. The instance clones this repo at GIT_SHA
 # with LEROBOT_CLONE_TOKEN. The Actions GITHUB_TOKEN is not used for that clone.
 # A green job means the handoff started. Training, Slack, publish, and instance
@@ -281,6 +282,10 @@ jobs:
           fi
           ./.github/scripts/slack_parent.sh post | tee -a "$GITHUB_OUTPUT"
 
+      - name: Clean stale tmux sessions
+        id: cleanup
+        run: ./.github/scripts/cleanup_stale_lambda_tmux.sh
+
       - name: Hand off train
         id: handoff
         env:
@@ -320,6 +325,7 @@ jobs:
           IMAGE_OUTCOME: ${{ steps.image.outcome }}
           REQUIRE_OUTCOME: ${{ steps.require.outcome }}
           SLACK_OUTCOME: ${{ steps.slack.outcome }}
+          CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
           HANDOFF_OUTCOME: ${{ steps.handoff.outcome }}
         run: |
           set -euo pipefail
@@ -339,6 +345,8 @@ jobs:
               detail="Require image"
             elif [[ "${HANDOFF_OUTCOME}" == "failure" ]]; then
               detail="Hand off train"
+            elif [[ "${CLEANUP_OUTCOME}" == "failure" ]]; then
+              detail="Clean stale tmux sessions"
             elif [[ "${SLACK_OUTCOME}" == "failure" ]]; then
               detail="Post Slack parent"
             else

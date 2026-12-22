@@ -33,6 +33,7 @@ import yaml
 from lerobot.configs.lambda_train import (
     _fail_setup_unless_passed,
     _launch_training,
+    _note_models_s3,
     _open_slack,
     _publish,
     _run_on_instance,
@@ -508,6 +509,13 @@ def test_failed_checkpoint_upload_is_logged(monkeypatch, tmp_path: Path, caplog)
         submit_checkpoint_upload(checkpoint)
         finish_checkpoint_uploads()
     assert "checkpoint upload failed (1)" in caplog.text
+
+
+def test_note_models_s3_writes_the_publish_prefix(tmp_path: Path, monkeypatch):
+    note = tmp_path / "models_s3"
+    monkeypatch.setattr("lerobot.configs.lambda_train._MODELS_S3_NOTE", note)
+    _note_models_s3("s3://bucket/models/act/run")
+    assert note.read_text() == "s3://bucket/models/act/run/"
 
 
 def test_publish_excludes_checkpoints(monkeypatch, tmp_path: Path):

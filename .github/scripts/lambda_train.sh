@@ -2,6 +2,8 @@
 # Launch one resolved Lambda GPU box and run training on it.
 # Lambda API calls go through lambda_cloud.sh. Slack, dataset sync, validation,
 # training, and publish run inside the container via python -m lerobot.configs.lambda_train.
+# The instance writes clone and train output to /var/tmp/lerobot/instance.log
+# and uploads that file next to the published models.
 #
 # Environment:
 #   LAMBDA_CLOUD_API_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
@@ -52,6 +54,23 @@ ECR_IMAGE="${ECR_REGISTRY}/kinetic-lerobot:${IMAGE_TAG}"
 
 log() {
     echo "[lambda_train] $*"
+}
+
+prepare_instance_log() {
+    sudo mkdir -p "${REMOTE_DATA_ROOT}"
+    sudo chown "$(id -un):$(id -gn)" "${REMOTE_DATA_ROOT}"
+    touch "${REMOTE_DATA_ROOT}/instance.log"
+}
+
+upload_instance_log() {
+    local dest log_file="${REMOTE_DATA_ROOT}/instance.log"
+    [[ -f "${log_file}" ]] || return 0
+    [[ -f "${REMOTE_DATA_ROOT}/models_s3" ]] || return 0
+    dest="$(tr -d '[:space:]' < "${REMOTE_DATA_ROOT}/models_s3")"
+    [[ -n "${dest}" ]] || return 1
+    [[ "${dest}" == */ ]] || dest="${dest}/"
+    log "uploading instance log to ${dest}instance.log"
+    aws s3 cp "${log_file}" "${dest}instance.log"
 }
 
 # Actions job page for this run. Falls back to the run page when the job id
@@ -130,8 +149,18 @@ on_instance() {
 }
 
 if [[ "${1:-}" == "--on-instance" ]]; then
-    on_instance
-    exit 0
+    prepare_instance_log
+    set +e
+    on_instance 2>&1 | tee -a "${REMOTE_DATA_ROOT}/instance.log"
+    status=${PIPESTATUS[0]}
+    upload_instance_log
+    upload_status=$?
+    set -e
+    if [[ "${status}" -eq 0 ]]; then
+        [[ -f "${REMOTE_DATA_ROOT}/models_s3" ]] || die "models prefix is missing; instance log was not uploaded"
+        [[ "${upload_status}" -eq 0 ]] || die "uploading instance log failed"
+    fi
+    exit "${status}"
 fi
 
 if [[ -z "${SLACK_PARENT_JSON:-}" && -n "${SLACK_PARENT_STATE:-}" && -f "${SLACK_PARENT_STATE}" ]]; then
@@ -222,9 +251,12 @@ done
 CLONE_REPO="${GITHUB_REPOSITORY:-kinetic-auto/lerobot}"
 log "cloning ${CLONE_REPO} at ${GIT_SHA} onto ${ip}"
 ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
-    "LEROBOT_CLONE_TOKEN=$(printf %q "${LEROBOT_CLONE_TOKEN}") GIT_SHA=$(printf %q "${GIT_SHA}") CONFIG_PATH=$(printf %q "${CONFIG_PATH}") CLONE_REPO=$(printf %q "${CLONE_REPO}") REMOTE_REPO=$(printf %q "${REMOTE_REPO}") bash -s" <<'CLONE' \
+    "LEROBOT_CLONE_TOKEN=$(printf %q "${LEROBOT_CLONE_TOKEN}") GIT_SHA=$(printf %q "${GIT_SHA}") CONFIG_PATH=$(printf %q "${CONFIG_PATH}") CLONE_REPO=$(printf %q "${CLONE_REPO}") REMOTE_REPO=$(printf %q "${REMOTE_REPO}") REMOTE_DATA_ROOT=$(printf %q "${REMOTE_DATA_ROOT}") bash -s" <<'CLONE' \
     || die "cloning ${CLONE_REPO} onto ${ip} failed"
 set -euo pipefail
+sudo mkdir -p "${REMOTE_DATA_ROOT}"
+sudo chown "$(id -un):$(id -gn)" "${REMOTE_DATA_ROOT}"
+exec > >(tee -a "${REMOTE_DATA_ROOT}/instance.log") 2>&1
 if ! command -v git >/dev/null; then
     sudo apt-get update
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y git

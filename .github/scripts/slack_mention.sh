@@ -20,7 +20,8 @@
 
 set -euo pipefail
 
-CHANNEL_DEFAULT="C0CLNAGR3H8"
+# TEMPORARY: this branch posts to the test channel. Restore C0CLNAGR3H8 before merge.
+CHANNEL_DEFAULT="C0C3H5G3ZAL"
 ID_RE='^[UW][A-Z0-9]+$'
 MENTION_RE='^<@[UW][A-Z0-9]+>$'
 AVAILABLE_NAME="lambda-available.tsv"

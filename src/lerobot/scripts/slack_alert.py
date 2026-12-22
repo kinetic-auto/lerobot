@@ -15,11 +15,12 @@
 # limitations under the License.
 """Post or update the Lambda train Slack parent without slack-sdk.
 
-The instance posts the parent as ``in progress`` and later edits that same
-message's title to ``done`` or ``error``. The edit keeps the inputs table
-that was posted. It does not rebuild the message, and it does not touch a
-parent this process did not post. Missing ``SLACK_BOT_TOKEN`` or
-``SLACK_CHANNEL`` prints ``slack=skipped`` and exits 0.
+The runner posts the yellow parent. This process edits that message, or one
+it posted itself, to ``done`` or ``error``. The edit keeps the inputs table
+that was posted. It does not rebuild the message. A parent this process did
+not post is edited only when ``SLACK_PARENT_JSON`` or ``SLACK_PARENT_STATE``
+names that message. Missing ``SLACK_BOT_TOKEN`` or ``SLACK_CHANNEL`` prints
+``slack=skipped`` and exits 0.
 
 Example:
 
@@ -41,6 +42,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from lerobot.common.train_monitor import (
@@ -90,6 +92,11 @@ def post_inputs(
     return thread_ts
 
 
+def remember_posted_parent(message_ts: str) -> None:
+    """Load a runner-posted parent so a later status edit can find it."""
+    _saved_parent(message_ts)
+
+
 def update_run_status(
     *,
     message_ts: str,
@@ -98,12 +105,13 @@ def update_run_status(
     token: str,
     channel: str,
 ) -> bool:
-    """Edit the title of a parent this process posted. False when it cannot.
+    """Edit the title of a parent this run posted. False when it cannot.
 
-    A missing record means this process did not post ``message_ts``. Nothing
-    is sent, so an older message is left as it is.
+    The record is the message this process posted, or the parent JSON the
+    runner passed in. Anything else is left as it is. The inputs table is
+    not rebuilt.
     """
-    saved = _posted.get(message_ts)
+    saved = _saved_parent(message_ts)
     if saved is None:
         return False
     text, blocks = replace_parent_heading(saved[0], saved[1], status, detail)
@@ -167,6 +175,36 @@ def main(argv: list[str] | None = None) -> int:
     if updated:
         print(f"message_ts={args.message_ts}")
     return 0
+
+
+def _saved_parent(message_ts: str) -> tuple[str, list[dict[str, Any]]] | None:
+    """In-memory post, or the runner state when it names this timestamp."""
+    saved = _posted.get(message_ts)
+    if saved is not None:
+        return saved
+    raw = os.environ.get("SLACK_PARENT_JSON", "").strip()
+    if not raw:
+        path = os.environ.get("SLACK_PARENT_STATE", "").strip()
+        if path:
+            try:
+                raw = Path(path).read_text()
+            except OSError:
+                raw = ""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or str(data.get("ts") or "") != message_ts:
+        return None
+    text = data.get("text")
+    blocks = data.get("blocks")
+    if not isinstance(text, str) or not isinstance(blocks, list):
+        return None
+    record = (text, blocks)
+    _posted[message_ts] = record
+    return record
 
 
 def _api(token: str, method: str, payload: dict[str, Any]) -> dict[str, Any] | None:

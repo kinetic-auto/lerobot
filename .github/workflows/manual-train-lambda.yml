@@ -180,7 +180,8 @@ jobs:
       - name: Notify resolve failure
         if: failure() && steps.instance.outcome == 'failure'
         env:
-          SLACK_CHANNEL: C0CLNAGR3H8
+          # TEMPORARY: this branch posts to the test channel. Restore C0CLNAGR3H8 before merge.
+          SLACK_CHANNEL: C0C3H5G3ZAL
           SLACK_MENTION: ${{ steps.dispatcher.outputs.mention }}
           INSTANCE_TYPE: ${{ inputs.instance_type }}
           LAMBDA_AVAILABLE_TSV: ${{ runner.temp }}/lambda-available.tsv
@@ -201,20 +202,25 @@ jobs:
           set -euo pipefail
           echo "check dataset=${DATASET}"
           echo "check config=${CONFIG}"
+          gate_error="${RUNNER_TEMP}/lambda-gate-error.txt"
           if [[ ! "${DATASET}" =~ ^s3://[A-Za-z0-9][A-Za-z0-9.-]{1,61}[A-Za-z0-9]/[^[:space:]/][^[:space:]]*$ ]]; then
+            echo "dataset must be an s3 URI with a bucket and a key, got '${DATASET}'" >"${gate_error}"
             echo "error: dataset must be an s3 URI with a bucket and a key, got '${DATASET}'" >&2
             exit 1
           fi
           if [[ ! "${CONFIG}" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then
+            echo "config must be a yaml filename with no directory, got '${CONFIG}'" >"${gate_error}"
             echo "error: config must be a yaml filename with no directory, got '${CONFIG}'" >&2
             exit 1
           fi
           mapfile -t matches < <(find . -path './.git' -prune -o -type f -name "${CONFIG}" -print)
           if [[ ${#matches[@]} -eq 0 ]]; then
+            echo "no file named ${CONFIG} in the checkout" >"${gate_error}"
             echo "error: no file named ${CONFIG} in the checkout" >&2
             exit 1
           fi
           if [[ ${#matches[@]} -gt 1 ]]; then
+            echo "${CONFIG} matches more than one file" >"${gate_error}"
             echo "error: ${CONFIG} matches more than one file:" >&2
             printf '%s\n' "${matches[@]}" >&2
             exit 1
@@ -238,14 +244,37 @@ jobs:
           secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
       - name: Require image
+        id: require
         if: steps.image.outputs.image-exists != '1'
         env:
           IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
         run: |
+          echo "kinetic-lerobot:${IMAGE_TAG} is not in ECR" > "${RUNNER_TEMP}/lambda-gate-error.txt"
           echo "error: kinetic-lerobot:${IMAGE_TAG} is not in ECR" >&2
           exit 1
 
+      - name: Post Slack parent
+        id: slack
+        env:
+          SLACK_CHANNEL: C0C3H5G3ZAL
+          SLACK_MENTION: ${{ steps.dispatcher.outputs.mention }}
+          DATASET_S3: ${{ steps.inputs.outputs.dataset }}
+          GIT_REF: ${{ inputs.ref || github.ref_name }}
+          GIT_SHA: ${{ steps.ref.outputs.sha }}
+          INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}
+          CONFIG_NAME: ${{ steps.inputs.outputs.config_name }}
+          LAMBDA_WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SLACK_PARENT_STATE: ${{ runner.temp }}/slack-parent.json
+        run: |
+          set -euo pipefail
+          if [[ ! -x .github/scripts/slack_parent.sh ]]; then
+            echo "thread_ts=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ./.github/scripts/slack_parent.sh post | tee -a "$GITHUB_OUTPUT"
+
       - name: Hand off train
+        id: handoff
         env:
           LAMBDA_CLOUD_API_KEY: ${{ secrets.LAMBDA_CLOUD_API_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -261,4 +290,50 @@ jobs:
           INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}
           REGION: ${{ steps.instance.outputs.region }}
           SLACK_MENTION: ${{ steps.dispatcher.outputs.mention }}
+          SLACK_THREAD_TS: ${{ steps.slack.outputs.thread_ts }}
+          SLACK_PARENT_STATE: ${{ runner.temp }}/slack-parent.json
+          LAMBDA_WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: ./.github/scripts/detach_lambda_train.sh
+
+      - name: Notify post-select failure
+        if: failure() && steps.instance.outcome == 'success'
+        env:
+          SLACK_CHANNEL: C0C3H5G3ZAL
+          SLACK_MENTION: ${{ steps.dispatcher.outputs.mention }}
+          DATASET_S3: ${{ inputs.dataset }}
+          GIT_REF: ${{ inputs.ref || github.ref_name }}
+          GIT_SHA: ${{ steps.ref.outputs.sha }}
+          INSTANCE_TYPE: ${{ steps.instance.outputs.instance_type }}
+          CONFIG_NAME: ${{ inputs.config }}
+          LAMBDA_WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SLACK_PARENT_STATE: ${{ runner.temp }}/slack-parent.json
+          INPUTS_OUTCOME: ${{ steps.inputs.outcome }}
+          IMAGE_OUTCOME: ${{ steps.image.outcome }}
+          REQUIRE_OUTCOME: ${{ steps.require.outcome }}
+          SLACK_OUTCOME: ${{ steps.slack.outcome }}
+          HANDOFF_OUTCOME: ${{ steps.handoff.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ ! -x .github/scripts/slack_parent.sh ]]; then
+            exit 0
+          fi
+          detail=""
+          if [[ -s "${RUNNER_TEMP}/lambda-gate-error.txt" ]]; then
+            detail="$(head -n 1 "${RUNNER_TEMP}/lambda-gate-error.txt")"
+          fi
+          if [[ -z "${detail}" ]]; then
+            if [[ "${INPUTS_OUTCOME}" == "failure" ]]; then
+              detail="Check dataset and yaml"
+            elif [[ "${IMAGE_OUTCOME}" == "failure" ]]; then
+              detail="Resolve image"
+            elif [[ "${REQUIRE_OUTCOME}" == "failure" ]]; then
+              detail="Require image"
+            elif [[ "${HANDOFF_OUTCOME}" == "failure" ]]; then
+              detail="Hand off train"
+            elif [[ "${SLACK_OUTCOME}" == "failure" ]]; then
+              detail="Post Slack parent"
+            else
+              detail="a step failed after the instance was selected"
+            fi
+          fi
+          DETAIL="${detail}" ./.github/scripts/slack_parent.sh fail

@@ -69,21 +69,22 @@ def _link_urls(blocks: object) -> list[str]:
     return urls
 
 
-def test_tmux_value_is_a_code_block():
-    command = "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
-    _text, blocks = build_kv_message("host", {"ssh": "ubuntu@203.0.113.10", "tmux": command})
+def test_host_commands_are_code_blocks_under_the_table():
+    logs = (
+        "tmux -S /tmp/lerobot-tmux.sock capture-pane -p -t lerobot-99 -S -\n"
+        "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
+    )
+    ssh = "ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@203.0.113.10"
+    _text, blocks = build_kv_message(
+        "host",
+        {"region": "us-west-1", "logs": logs, "ssh": ssh},
+    )
 
-    rows = blocks[1]["rows"]
-    assert rows[0][1] == {"type": "raw_text", "text": "ubuntu@203.0.113.10"}
-    assert rows[1][1] == {
-        "type": "rich_text",
-        "elements": [
-            {
-                "type": "rich_text_preformatted",
-                "elements": [{"type": "text", "text": command}],
-            }
-        ],
-    }
+    assert blocks[1]["type"] == "table"
+    assert blocks[1]["rows"][0][0]["text"] == "region"
+    assert all(row[0].get("text") not in {"logs", "ssh"} for row in blocks[1]["rows"])
+    assert blocks[2]["text"]["text"] == f"*logs*\n```{logs}```"
+    assert blocks[3]["text"]["text"] == f"*ssh*\n```{ssh}```"
 
 
 def test_kv_message_uses_the_section_icon():
@@ -137,13 +138,17 @@ def test_lambda_host_fields_use_the_instance(tmp_path, monkeypatch):
     monkeypatch.setenv("LAMBDA_TMUX_CMD", "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99")
     rows = dict(metadata_rows(_config(tmp_path)))
 
-    assert rows["ssh"] == "ubuntu@203.0.113.10"
+    assert rows["ssh"] == "ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@203.0.113.10"
     assert "hostname" not in rows
     assert "ip" not in rows
     assert rows["region"] == "us-west-1"
     assert rows["gpu_model"] == "gpu_1x_a10"
     assert "gpus" not in rows
-    assert rows["tmux"] == "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
+    assert rows["logs"] == (
+        "tmux -S /tmp/lerobot-tmux.sock capture-pane -p -t lerobot-99 -S -\n"
+        "tmux -S /tmp/lerobot-tmux.sock attach -t lerobot-99"
+    )
+    assert "tmux" not in rows
     assert "lambda-box" not in rows.values()
     assert "container-id" not in rows.values()
 
@@ -382,8 +387,8 @@ def test_parent_message_posts_metadata_and_saves_thread(tmp_path, monkeypatch):
     assert parent["blocks"][0]["text"]["text"] == "*:large_yellow_circle: LAMBDA_TRAIN*"
     assert parent["blocks"][1]["type"] == "table"
     model, data, training_post, host = (post.kwargs for post in posts[1:5])
-    assert model["blocks"][0] == {"type": "divider"}
-    assert model["text"].startswith("---\n")
+    assert model["blocks"][0]["type"] == "section"
+    assert not model["text"].startswith("---")
     headings = [
         next(block["text"]["text"] for block in post["blocks"] if block.get("type") == "section")
         for post in (model, data, training_post, host)
@@ -454,7 +459,8 @@ def test_existing_thread_updates_setup_and_posts_training_status_last(tmp_path, 
     posts = client.chat_postMessage.call_args_list
     assert len(posts) == 6
     sections = [post.kwargs for post in posts[:4]]
-    assert sections[0]["blocks"][0] == {"type": "divider"}
+    assert sections[0]["blocks"][0]["type"] == "section"
+    assert not sections[0]["text"].startswith("---")
     assert sections[-1]["blocks"][-1] == {"type": "divider"}
     headings = [
         next(block["text"]["text"] for block in post["blocks"] if block.get("type") == "section")

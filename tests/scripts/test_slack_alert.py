@@ -111,6 +111,8 @@ def test_update_status_leaves_an_unposted_message_alone(monkeypatch, capsys):
     slack_alert._posted.clear()
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
     monkeypatch.setenv("SLACK_CHANNEL", "C1")
+    monkeypatch.delenv("SLACK_PARENT_JSON", raising=False)
+    monkeypatch.delenv("SLACK_PARENT_STATE", raising=False)
     called = False
 
     def fake_urlopen(request, timeout=0):
@@ -134,6 +136,77 @@ def test_update_status_leaves_an_unposted_message_alone(monkeypatch, capsys):
     assert code == 0
     assert called is False
     assert capsys.readouterr().out.strip() == ""
+
+
+def test_update_status_loads_the_runner_parent_and_puts_the_error_under_the_table(monkeypatch, capsys):
+    slack_alert._posted.clear()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_CHANNEL", "C1")
+    calls: list[dict[str, object]] = []
+
+    class _Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def fake_urlopen(request, timeout=0):
+        body = json.loads(request.data.decode())
+        calls.append({"url": request.full_url, "body": body, "timeout": timeout})
+        return _Response(b'{"ok": true, "ts": "1710000000.000200", "channel": "C1"}')
+
+    monkeypatch.setattr("lerobot.scripts.slack_alert.urllib.request.urlopen", fake_urlopen)
+    posted = main(
+        [
+            "post-inputs",
+            "--dataset",
+            "s3://bucket/datasets/set/",
+            "--git-ref",
+            "feat/tensorboard-training",
+            "--instance-type",
+            "gpu_1x_a10",
+            "--config",
+            "example.yaml",
+        ]
+    )
+    assert posted == 0
+    capsys.readouterr()
+    original = calls[0]["body"]
+    assert isinstance(original, dict)
+    slack_alert._posted.clear()
+    monkeypatch.setenv(
+        "SLACK_PARENT_JSON",
+        json.dumps(
+            {
+                "ts": "1710000000.000200",
+                "channel": "C1",
+                "text": original["text"],
+                "blocks": original["blocks"],
+            }
+        ),
+    )
+
+    code = main(
+        [
+            "update-status",
+            "--message-ts",
+            "1710000000.000200",
+            "--status",
+            "error",
+            "--detail",
+            "ssh to 10.0.0.8 did not come up",
+        ]
+    )
+
+    assert code == 0
+    assert capsys.readouterr().out.strip() == "message_ts=1710000000.000200"
+    body = calls[1]["body"]
+    assert isinstance(body, dict)
+    assert body["blocks"][1] == original["blocks"][1]
+    assert body["blocks"][0]["text"]["text"].startswith("*:red_circle:")
+    assert body["blocks"][-1]["text"]["text"] == "ssh to 10.0.0.8 did not come up"
+    assert body["text"].splitlines()[-1] == "ssh to 10.0.0.8 did not come up"
 
 
 def request_has_no_token(seen: dict[str, object]) -> bool:

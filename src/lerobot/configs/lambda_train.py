@@ -63,7 +63,8 @@ _MONITOR_FIELDS = frozenset({"enable"})
 _PACIFIC = ZoneInfo("America/Los_Angeles")
 _RUN_STAMP = re.compile(r"^\d{6}-\d{6}$")
 _RUN_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
-_SLACK_CHANNEL = "C0CLNAGR3H8"
+# TEMPORARY: this branch posts to the test channel. Restore C0CLNAGR3H8 before merge.
+_SLACK_CHANNEL = "C0C3H5G3ZAL"
 logger = logging.getLogger(__name__)
 _checkpoint_uploads: ThreadPoolExecutor | None = None
 _checkpoint_upload_lock = threading.Lock()
@@ -230,7 +231,7 @@ def _local_dataset_root(dataset_s3: str) -> str:
 
 
 def _run_on_instance(config_path: str) -> None:
-    """Sync, validate, train, and publish. Slack starts here, not on the runner."""
+    """Sync, validate, train, and publish. The runner already posted the parent."""
     spec = load_lambda_train_spec(config_path)
     config_name = os.environ.get("LAMBDA_CONFIG_NAME", "").strip() or Path(config_path).name
     try:
@@ -265,9 +266,24 @@ def _run_on_instance(config_path: str) -> None:
     _set_parent_status(thread_ts, "done", "")
 
 
-def _open_slack(dataset_s3: str, config_name: str) -> str:
-    from lerobot.scripts.slack_alert import post_inputs
+def _note_slack_reported() -> None:
+    """Tell the host this process already updated the parent."""
+    path = os.environ.get("LAMBDA_SLACK_REPORTED", "").strip()
+    if not path:
+        return
+    try:
+        Path(path).write_text("1\n")
+    except OSError:
+        return
 
+
+def _open_slack(dataset_s3: str, config_name: str) -> str:
+    from lerobot.scripts.slack_alert import post_inputs, remember_posted_parent
+
+    existing = os.environ.get("SLACK_THREAD_TS", "").strip()
+    if existing:
+        remember_posted_parent(existing)
+        return existing
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
     channel = os.environ.get("SLACK_CHANNEL", "").strip()
     if not token or not channel:
@@ -294,13 +310,15 @@ def _set_parent_status(thread_ts: str, status: str, detail: str) -> None:
     channel = os.environ.get("SLACK_CHANNEL", "").strip()
     if not token or not channel:
         return
-    update_run_status(
+    updated = update_run_status(
         message_ts=thread_ts,
         status=status,
         detail=detail,
         token=token,
         channel=channel,
     )
+    if updated:
+        _note_slack_reported()
 
 
 def _setup_failure_detail(exc: BaseException) -> str:

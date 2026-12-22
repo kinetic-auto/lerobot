@@ -42,9 +42,19 @@ cp -a "${REPO}/.github/scripts/lambda_train.sh" \
     "${REPO}/.github/scripts/lambda_cloud.sh" \
     "${REPO}/.github/scripts/session_name.sh" \
     "${JOB_DIR}/.github/scripts/"
+if [[ -f "${REPO}/.github/scripts/slack_parent.sh" ]]; then
+    cp -a "${REPO}/.github/scripts/slack_parent.sh" "${JOB_DIR}/.github/scripts/"
+fi
+if [[ -n "${SLACK_PARENT_STATE:-}" && -f "${SLACK_PARENT_STATE}" ]]; then
+    cp -a "${SLACK_PARENT_STATE}" "${JOB_DIR}/slack-parent.json"
+    SLACK_PARENT_STATE="${JOB_DIR}/slack-parent.json"
+fi
 chmod 755 "${JOB_DIR}/.github/scripts/lambda_train.sh" \
     "${JOB_DIR}/.github/scripts/lambda_cloud.sh" \
     "${JOB_DIR}/.github/scripts/session_name.sh"
+if [[ -f "${JOB_DIR}/.github/scripts/slack_parent.sh" ]]; then
+    chmod 755 "${JOB_DIR}/.github/scripts/slack_parent.sh"
+fi
 cp -a "${REPO}/src/." "${JOB_DIR}/src/"
 cp -a "${REPO}/${CONFIG_PATH}" "${JOB_DIR}/${CONFIG_PATH}"
 
@@ -66,6 +76,7 @@ for name in \
     IMAGE_TAG \
     CONFIG_NAME CONFIG_PATH DATASET_S3 GIT_REF GIT_SHA RESOLVED_REF \
     INSTANCE_TYPE REGION SLACK_BOT_TOKEN SLACK_CHANNEL SLACK_MENTION \
+    SLACK_THREAD_TS SLACK_PARENT_STATE LAMBDA_WORKFLOW_URL \
     GITHUB_RUN_ID GITHUB_REPOSITORY GITHUB_TOKEN GITHUB_SERVER_URL GITHUB_API_URL \
     GITHUB_RUN_ATTEMPT HOME PATH LAMBDA_TMUX_CMD LEROBOT_SESSION_NAME
 do
@@ -78,3 +89,6 @@ env -u RUNNER_TRACKING_ID \
     "${TMUX_BIN}" -S "${SOCKET}" new-session -d -s "${SESSION}" -c "${JOB_DIR}" \
     "${session_env[@]}" \
     "${pane}"
+# Default history is 2000 lines. The host reply's capture-pane command needs the run.
+env -u RUNNER_TRACKING_ID \
+    "${TMUX_BIN}" -S "${SOCKET}" set-option -t "${SESSION}" history-limit 100000

@@ -19,8 +19,8 @@ The parent Slack message is the run title plus the user's inputs. A yellow,
 green, or red icon is the run status. ``SLACK_MENTION`` is in the title.
 An error is a block under the title. ``chat.update`` changes that title on
 the message this process posted and does not rebuild the inputs table.
-Model, data, training, and host config are thread replies. A divider precedes
-the model title and another follows the host table. The last thread reply is
+Model, data, training, and host config are thread replies. The model reply
+is the first thread block. A divider follows the host table. The last thread reply is
 the training status, ``icon status  |  progress  |  elapsed``, updated in
 place, and it carries the loss plot. Train and test losses are also written
 as TensorBoard scalars under ``{output_dir}/tensorboard``. The event file is
@@ -183,19 +183,6 @@ def _link_table_cell(url: str, text: str) -> dict[str, Any]:
     }
 
 
-def _code_table_cell(text: str) -> dict[str, Any]:
-    """A monospace code block. Used for the tmux attach command."""
-    return {
-        "type": "rich_text",
-        "elements": [
-            {
-                "type": "rich_text_preformatted",
-                "elements": [{"type": "text", "text": str(text)[:_TABLE_CELL_LIMIT]}],
-            }
-        ],
-    }
-
-
 def _value_table_cell(value: str, url: str | None) -> dict[str, Any]:
     """Plain text, or one link when the value is ``s3://`` or ``url`` is set."""
     if url:
@@ -213,7 +200,7 @@ def _kv_table_block(rows: list[MonitorRow]) -> dict[str, Any] | None:
     for row in rows:
         key, value, url, key_url = _row_parts(row)
         key_cell = _link_table_cell(key_url, key) if key_url else _raw_table_cell(key)
-        value_cell = _code_table_cell(value) if key == "tmux" else _value_table_cell(value, url)
+        value_cell = _value_table_cell(value, url)
         table_rows.append([key_cell, value_cell])
     return {
         "type": "table",
@@ -271,19 +258,23 @@ def metadata_sections(cfg: TrainPipelineConfig) -> dict[str, dict[str, str]]:
 def _host_fields() -> dict[str, str]:
     """Machine that is training. Empty discovered values are omitted.
 
-    A Lambda run reports ``ubuntu@<ip>`` and the supertower tmux attach
-    command passed into the container. The guest hostname is the same address
-    as the public IP, so it is not a separate row. This does not use the
-    container id from ``socket.gethostname``.
+    A Lambda run reports the supertower commands that print the tmux
+    scrollback and SSH to the instance. Those two values are posted as code
+    blocks, not table cells. The guest hostname is the same address as the
+    public IP, so it is not a separate row. This does not use the container
+    id from ``socket.gethostname``.
     """
     host: dict[str, str] = {}
     if os.environ.get("LAMBDA_GPUS", "").strip():
+        tmux_cmd = os.environ.get("LAMBDA_TMUX_CMD", "").strip()
+        socket, session = _tmux_target(tmux_cmd)
+        if session:
+            host["logs"] = (
+                f"tmux -S {socket} capture-pane -p -t {session} -S -\ntmux -S {socket} attach -t {session}"
+            )
         ip = os.environ.get("LAMBDA_IP", "").strip()
         if ip:
-            host["ssh"] = f"ubuntu@{ip}"
-        tmux_cmd = os.environ.get("LAMBDA_TMUX_CMD", "").strip()
-        if tmux_cmd:
-            host["tmux"] = tmux_cmd
+            host["ssh"] = f"ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes ubuntu@{ip}"
     else:
         host["hostname"] = host_name()
     for env_name, label in (
@@ -294,6 +285,22 @@ def _host_fields() -> dict[str, str]:
         if value:
             host[label] = value
     return host
+
+
+def _tmux_target(command: str) -> tuple[str, str]:
+    """Socket and session from ``tmux -S <socket> attach -t <session>``."""
+    parts = command.split()
+    socket = "/tmp/lerobot-tmux.sock"
+    session = ""
+    if "-S" in parts and parts.index("-S") + 1 < len(parts):
+        socket = parts[parts.index("-S") + 1]
+    if "-t" in parts and parts.index("-t") + 1 < len(parts):
+        session = parts[parts.index("-t") + 1]
+    return socket, session
+
+
+# Host values posted as their own code blocks. A table cell dropped the host reply.
+_HOST_COMMANDS = ("logs", "ssh")
 
 
 def metadata_rows(cfg: TrainPipelineConfig) -> list[tuple[str, str]]:
@@ -455,11 +462,21 @@ def build_kv_message(icon_key: str, fields: dict[str, str]) -> tuple[str, list[d
     ``build_monitor_message`` instead of this table.
     """
     heading = f"{SECTION_ICONS[icon_key]} {icon_key.upper()}"
-    lines = [heading, *[f"{key}: {value}" for key, value in fields.items()]]
+    commands = [(key, fields[key]) for key in _HOST_COMMANDS if key in fields]
+    table_fields = [(key, value) for key, value in fields.items() if key not in _HOST_COMMANDS]
+    lines = [heading, *[f"{key}: {value}" for key, value in table_fields]]
     blocks: list[dict[str, Any]] = [_heading_block(heading)]
-    table = _kv_table_block(list(fields.items()))
+    table = _kv_table_block(table_fields)
     if table:
         blocks.append(table)
+    for key, value in commands:
+        lines.append(f"{key}:\n{value}")
+        blocks.append(
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": f"*{key}*\n```{value}```"},
+            }
+        )
     return "\n".join(lines), blocks
 
 
@@ -721,9 +738,9 @@ class TrainMonitor:
     def start(self, step: int = 0) -> None:
         """Open TensorBoard, mark setup passed, post config, then the training status.
 
-        ``SLACK_THREAD_TS`` means the instance already posted the parent. The
-        training status is a new last reply. The parent title is not the
-        progress line.
+        ``SLACK_THREAD_TS`` means the parent is already posted. Config replies
+        and the training status are still posted under it. The parent title
+        is not the progress line.
         """
         self._open_writer()
         if self.cfg.resume:
@@ -842,9 +859,6 @@ class TrainMonitor:
             if not self.thread_ts:
                 return
             fallback, blocks = build_kv_message(icon_key, fields)
-            if index == 0:
-                blocks.insert(0, {"type": "divider"})
-                fallback = f"---\n{fallback}"
             if index == last:
                 blocks.append({"type": "divider"})
                 fallback = f"{fallback}\n---"

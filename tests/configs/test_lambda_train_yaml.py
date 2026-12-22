@@ -33,6 +33,7 @@ import yaml
 from lerobot.configs.lambda_train import (
     _fail_setup_unless_passed,
     _launch_training,
+    _open_slack,
     _publish,
     _run_on_instance,
     _setup_failure_detail,
@@ -251,6 +252,29 @@ def test_setup_failure_detail_for_accelerate_exit():
     assert _setup_failure_detail(SystemExit(1)) == "training exited (1)"
 
 
+def test_open_slack_keeps_the_runner_parent(monkeypatch):
+    from lerobot.scripts import slack_alert
+
+    slack_alert._posted.clear()
+    parent = {
+        "ts": "1710000000.000100",
+        "channel": "C1",
+        "text": ":large_yellow_circle: LAMBDA_TRAIN\nds: s3://bucket/set/",
+        "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "*title*"}}, {"type": "table"}],
+    }
+    monkeypatch.setenv("SLACK_THREAD_TS", "1710000000.000100")
+    monkeypatch.setenv("SLACK_PARENT_JSON", json.dumps(parent))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_CHANNEL", "C1")
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("must not post a second parent")
+
+    monkeypatch.setattr("lerobot.scripts.slack_alert.post_inputs", fail)
+    assert _open_slack("s3://bucket/set/", "quick-example.yaml") == "1710000000.000100"
+    assert slack_alert._posted["1710000000.000100"][1][1]["type"] == "table"
+
+
 def test_fail_setup_updates_the_parent_when_sentinel_exists(monkeypatch, tmp_path: Path):
     sentinel = tmp_path / "setup_passed"
     sentinel.write_text("passed\n")
@@ -365,6 +389,8 @@ def test_training_crash_after_setup_posts_a_thread_reply(monkeypatch, tmp_path: 
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
     monkeypatch.setenv("SLACK_CHANNEL", "C1")
     monkeypatch.setenv("SLACK_MENTION", "<@U09GFTPC15J>")
+    monkeypatch.delenv("SLACK_THREAD_TS", raising=False)
+    monkeypatch.delenv("SLACK_PARENT_JSON", raising=False)
 
     calls: list[dict[str, object]] = []
 

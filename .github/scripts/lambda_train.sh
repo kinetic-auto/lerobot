@@ -14,8 +14,10 @@
 #   INSTANCE_TYPE  gpu_Nx_* from the resolve step. N is the GPU count.
 #   REGION         region from the resolve step
 #   IMAGE_TAG      kinetic-lerobot tag to pull. Empty uses latest.
-#   SLACK_BOT_TOKEN  forwarded into the container; the workflow does not post
+#   SLACK_BOT_TOKEN  forwarded into the container
 #   SLACK_MENTION    Slack mention for the parent title, or empty
+#   SLACK_THREAD_TS  parent the workflow already posted, or empty
+#   SLACK_PARENT_STATE  JSON record of that parent, on this machine
 
 set -euo pipefail
 
@@ -26,10 +28,18 @@ SSH_WAIT_SECONDS=1200
 REMOTE_DATA_ROOT="/var/tmp/lerobot"
 ECR_REGISTRY="793453186550.dkr.ecr.us-west-1.amazonaws.com"
 IMAGE_TAG="${IMAGE_TAG:-latest}"
-SLACK_CHANNEL="C0CLNAGR3H8"
+# TEMPORARY: this branch posts to the test channel. Restore C0CLNAGR3H8 before merge.
+SLACK_CHANNEL="C0C3H5G3ZAL"
 
 die() {
     echo "error: $*" >&2
+    local script="${SLACK_PARENT_SCRIPT:-}"
+    if [[ -z "${script}" && -n "${BASH_SOURCE[0]:-}" && "${BASH_SOURCE[0]}" != bash ]]; then
+        script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/slack_parent.sh"
+    fi
+    if [[ -n "${script}" && -x "${script}" ]]; then
+        DETAIL="$*" "${script}" fail || true
+    fi
     exit 1
 }
 
@@ -75,12 +85,16 @@ on_instance() {
     sudo chown -R "$(id -un):$(id -gn)" "${REMOTE_DATA_ROOT}"
 
     log "logging in to ${ECR_REGISTRY}"
-    sg docker -c "bash -c 'aws ecr get-login-password --region ${AWS_DEFAULT_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}'"
-    sg docker -c "docker pull ${ECR_IMAGE} && docker tag ${ECR_IMAGE} lerobot-train:latest"
+    sg docker -c "bash -c 'aws ecr get-login-password --region ${AWS_DEFAULT_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}'" \
+        || die "ecr login failed"
+    sg docker -c "docker pull ${ECR_IMAGE} && docker tag ${ECR_IMAGE} lerobot-train:latest" \
+        || die "image pull failed"
 
     log "running training container"
     LAMBDA_HOSTNAME="$(hostname)"
     export LAMBDA_HOSTNAME
+    export SLACK_PARENT_JSON="${SLACK_PARENT_JSON:-}"
+    status=0
     sg docker -c "docker run --rm --gpus all --shm-size=16g \
         -v ${REMOTE_DATA_ROOT}:/data \
         -v ${REMOTE_DATA_ROOT}/model_zoo:/lerobot/model_zoo \
@@ -90,17 +104,34 @@ on_instance() {
         -e LAMBDA_REGION -e LAMBDA_GPUS -e LAMBDA_GPU_MODEL -e LAMBDA_DATASET_S3 \
         -e LAMBDA_GIT_REF -e LAMBDA_GIT_SHA -e LAMBDA_RESOLVED_REF -e LAMBDA_CONFIG_NAME \
         -e LAMBDA_HOSTNAME -e LAMBDA_IP -e LAMBDA_WORKFLOW_URL -e LAMBDA_TMUX_CMD \
-        -e SLACK_BOT_TOKEN -e SLACK_CHANNEL -e SLACK_MENTION \
+        -e SLACK_BOT_TOKEN -e SLACK_CHANNEL -e SLACK_MENTION -e SLACK_THREAD_TS \
+        -e SLACK_PARENT_JSON \
         -e LAMBDA_SETUP_SENTINEL=/data/setup_passed \
+        -e LAMBDA_SLACK_REPORTED=/data/slack_reported \
         -w /lerobot \
         lerobot-train:latest \
-        python -m lerobot.configs.lambda_train /config/train.yaml"
+        python -m lerobot.configs.lambda_train /config/train.yaml" || status=$?
+    if [[ "${status}" -ne 0 && ! -f "${REMOTE_DATA_ROOT}/slack_reported" ]]; then
+        die "training container failed"
+    fi
+    if [[ "${status}" -ne 0 ]]; then
+        exit "${status}"
+    fi
 }
 
 if [[ "${1:-}" == "--on-instance" ]]; then
     on_instance
     exit 0
 fi
+
+if [[ -z "${SLACK_PARENT_JSON:-}" && -n "${SLACK_PARENT_STATE:-}" && -f "${SLACK_PARENT_STATE}" ]]; then
+    SLACK_PARENT_JSON="$(cat "${SLACK_PARENT_STATE}")"
+fi
+export SLACK_PARENT_JSON="${SLACK_PARENT_JSON:-}"
+if [[ -z "${SLACK_THREAD_TS:-}" && -n "${SLACK_PARENT_JSON}" ]]; then
+    SLACK_THREAD_TS="$(jq -r '.ts // empty' <<<"${SLACK_PARENT_JSON}" 2>/dev/null || true)"
+fi
+export SLACK_THREAD_TS="${SLACK_THREAD_TS:-}"
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=session_name.sh
@@ -145,7 +176,8 @@ trap 'rm -f "${launch_out}"' EXIT
     --instance-type "${INSTANCE_TYPE}" \
     --region "${REGION}" \
     --ssh-key-name "${SSH_KEY_NAME}" \
-    --name "${LEROBOT_SESSION_NAME}" | tee "${launch_out}"
+    --name "${LEROBOT_SESSION_NAME}" | tee "${launch_out}" \
+    || die "launch failed"
 instance_id="$(awk -F= '$1 == "instance_id" { print $2 }' "${launch_out}" | tail -n 1)"
 ip="$(awk -F= '$1 == "ip" { print $2 }' "${launch_out}" | tail -n 1)"
 [[ -n "${instance_id}" && -n "${ip}" ]] || die "launch did not print instance_id and ip"
@@ -177,15 +209,36 @@ while true; do
 done
 
 log "copying code to ${ip}"
-ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "mkdir -p ~/train-src"
-rsync -a --delete -e "ssh ${SSH_OPTS[*]}" "${REPO}/src/" "${SSH_USER}@${ip}:~/train-src/"
-scp "${SSH_OPTS[@]}" "${CONFIG_FILE}" "${SSH_USER}@${ip}:~/train.yaml"
+ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "mkdir -p ~/train-src" || die "preparing ${ip} failed"
+rsync -a --delete -e "ssh ${SSH_OPTS[*]}" "${REPO}/src/" "${SSH_USER}@${ip}:~/train-src/" \
+    || die "copying the source to ${ip} failed"
+scp "${SSH_OPTS[@]}" "${CONFIG_FILE}" "${SSH_USER}@${ip}:~/train.yaml" \
+    || die "copying the config to ${ip} failed"
+parent_script="${REPO}/.github/scripts/slack_parent.sh"
+remote_parent_script=""
+if [[ -x "${parent_script}" ]]; then
+    scp "${SSH_OPTS[@]}" "${parent_script}" "${SSH_USER}@${ip}:~/slack_parent.sh" \
+        || die "copying slack_parent.sh to ${ip} failed"
+    ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" "chmod 755 ~/slack_parent.sh" \
+        || die "preparing slack_parent.sh on ${ip} failed"
+    remote_parent_script="/home/ubuntu/slack_parent.sh"
+fi
 
 log "training on ${ip}"
-LAMBDA_WORKFLOW_URL="$(workflow_job_url)"
+if [[ -z "${LAMBDA_WORKFLOW_URL:-}" ]]; then
+    LAMBDA_WORKFLOW_URL="$(workflow_job_url)"
+fi
+train_status=0
 ssh "${SSH_OPTS[@]}" "${SSH_USER}@${ip}" \
-    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") IMAGE_TAG=$(printf %q "${IMAGE_TAG}") SRC_DIR=/home/ubuntu/train-src CONFIG_PATH=/home/ubuntu/train.yaml LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") SLACK_MENTION=$(printf %q "${SLACK_MENTION:-}") bash -s -- --on-instance" \
-    < "${BASH_SOURCE[0]}"
+    "AWS_ACCESS_KEY_ID=$(printf %q "${AWS_ACCESS_KEY_ID}") AWS_SECRET_ACCESS_KEY=$(printf %q "${AWS_SECRET_ACCESS_KEY}") AWS_DEFAULT_REGION=$(printf %q "${AWS_DEFAULT_REGION}") IMAGE_TAG=$(printf %q "${IMAGE_TAG}") SRC_DIR=/home/ubuntu/train-src CONFIG_PATH=/home/ubuntu/train.yaml LAMBDA_REGION=$(printf %q "${REGION}") LAMBDA_GPUS=$(printf %q "${GPUS}") LAMBDA_GPU_MODEL=$(printf %q "${INSTANCE_TYPE}") LAMBDA_GIT_REF=$(printf %q "${GIT_REF}") LAMBDA_GIT_SHA=$(printf %q "${GIT_SHA}") LAMBDA_RESOLVED_REF=$(printf %q "${RESOLVED_REF}") LAMBDA_CONFIG_NAME=$(printf %q "${CONFIG_NAME}") LAMBDA_DATASET_S3=$(printf %q "${DATASET_S3}") LAMBDA_IP=$(printf %q "${ip}") LAMBDA_WORKFLOW_URL=$(printf %q "${LAMBDA_WORKFLOW_URL}") LAMBDA_TMUX_CMD=$(printf %q "${LAMBDA_TMUX_CMD:-}") SLACK_BOT_TOKEN=$(printf %q "${SLACK_BOT_TOKEN:-}") SLACK_CHANNEL=$(printf %q "${SLACK_CHANNEL}") SLACK_MENTION=$(printf %q "${SLACK_MENTION:-}") SLACK_THREAD_TS=$(printf %q "${SLACK_THREAD_TS:-}") SLACK_PARENT_JSON=$(printf %q "${SLACK_PARENT_JSON:-}") SLACK_PARENT_SCRIPT=$(printf %q "${remote_parent_script}") bash -s -- --on-instance" \
+    < "${BASH_SOURCE[0]}" || train_status=$?
+if [[ "${train_status}" -eq 255 ]]; then
+    die "ssh to ${ip} failed during training"
+fi
+if [[ "${train_status}" -ne 0 ]]; then
+    log "training on ${ip} exited ${train_status}"
+    exit "${train_status}"
+fi
 
 log "terminating ${instance_id}"
 "${CLOUD}" terminate --instance-id "${instance_id}"
